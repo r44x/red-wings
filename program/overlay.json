@@ -1,0 +1,62 @@
+{
+  "header": {"initials": "RW", "game": "Final Fantasy IV: The Complete Collection", "title": "Red Wings", "pauses": true},
+  "players": {"max": 1, "per_player_prompts": false},
+  "about": {
+    "version": "",
+    "licences": "Red-Wings (MIT), SDL3 (zlib), TinyCC (LGPL), Inter Tight, Space Grotesk and JetBrains Mono (OFL), Kenney Input Prompts (CC0).",
+    "disclaimer": "Red-Wings is an independent fan project. It is not affiliated with, endorsed by or sponsored by Square Enix or Sony. All trademarks belong to their owners."
+  },
+  "launcher": {"console": "Sony PSP", "facts": ["product_code", "format", "version", "native_code"], "actions": []},
+  "tabs": {
+    "video": [
+      {"builtin": "window_mode"},
+      {"builtin": "resolution"},
+      {"builtin": "vsync"},
+      {"type": "segmented", "id": "render_scale", "label": "Internal resolution", "ini": "video_render_scale", "default": "1",
+       "help": "1x draws at the PSP's own 480 x 272. 2x draws everything at 960 x 544: sharper, and about twice the work.",
+       "choices": [{"label": "1x", "value": "1"}, {"label": "2x", "value": "2"}]},
+      {"type": "segmented", "id": "aspect", "label": "Picture shape", "ini": "video_aspect", "default": "fit", "live": true,
+       "help": "Keep the PSP's shape (30:17, within 1% of 16:9), or fill the whole window.",
+       "choices": [{"label": "Keep shape", "value": "fit"}, {"label": "Fill window", "value": "fill"}]},
+      {"type": "toggle", "id": "smooth", "label": "Smooth scaling", "ini": "video_smooth", "default": "1", "live": true,
+       "help": "Blends pixels as the picture is scaled up. Off keeps them sharp but uneven in size."}
+    ],
+    "audio": [
+      {"builtin": "master_volume"}
+    ],
+    "controls": [
+      {"builtin": "input_device"},
+      {"builtin": "button_prompts"},
+      {"type": "binding", "id": "up", "label": "Up", "key": "Up", "pad": "dpad_up"},
+      {"type": "binding", "id": "down", "label": "Down", "key": "Down", "pad": "dpad_down"},
+      {"type": "binding", "id": "left", "label": "Left", "key": "Left", "pad": "dpad_left"},
+      {"type": "binding", "id": "right", "label": "Right", "key": "Right", "pad": "dpad_right"},
+      {"type": "binding", "id": "cross", "label": "Cross", "key": "X", "pad": "south"},
+      {"type": "binding", "id": "circle", "label": "Circle", "key": "Z", "pad": "east"},
+      {"type": "binding", "id": "square", "label": "Square", "key": "S", "pad": "west"},
+      {"type": "binding", "id": "triangle", "label": "Triangle", "key": "A", "pad": "north"},
+      {"type": "binding", "id": "l", "label": "L", "key": "Q", "pad": "lb"},
+      {"type": "binding", "id": "r", "label": "R", "key": "W", "pad": "rb"},
+      {"type": "binding", "id": "start", "label": "Start", "key": "Return", "pad": "start"},
+      {"type": "binding", "id": "select", "label": "Select", "key": "Backspace", "pad": "back"}
+    ],
+    "saves": [
+      {"builtin": "open_saves"},
+      {"builtin": "save_stats"},
+      {"builtin": "separator"},
+      {"builtin": "export_saves"},
+      {"builtin": "import_saves"}
+    ],
+    "recompilation": [
+      {"builtin": "reset_recompilation"},
+      {"builtin": "separator"},
+      {"builtin": "about"}
+    ],
+    "system": [
+      {"builtin": "resume"},
+      {"builtin": "restart"},
+      {"builtin": "back_to_launcher"},
+      {"builtin": "quit"}
+    ]
+  }
+}

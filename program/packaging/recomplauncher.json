@@ -1,0 +1,81 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "Red Wings",
+  "repo": "r44x/red-wings",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Final Fantasy IV: The Complete Collection disc (USA ULUS-10560, Europe ULES-01521 or Japan NPJH-50414): an .iso or .chd, or a folder of the disc's files.",
+      "help": "Your own dump of the UMD, or of the Japanese PSN release. It is copied into Red Wings' data folder, since the game reads it while it plays.",
+      "role": "game",
+      "formats": [
+        { "type": "file", "extensions": ["iso", "ISO", "chd", "CHD"] },
+        { "type": "folder" }
+      ]
+    },
+    {
+      "id": "eboot",
+      "label": "The decrypted EBOOT.BIN of that disc (EBOOT.BIN, EBOOT.BIN.dec or an .elf)",
+      "help": "The game's code, decrypted from your own disc with your own decryption tool. Red Wings never decrypts anything.",
+      "role": "other",
+      "formats": [{ "type": "file", "extensions": ["BIN", "bin", "dec", "DEC", "elf", "ELF"] }]
+    }
+  ],
+  "prepare": {
+    "program": ["rw-cli.exe", "Red-Wings-linux-x86_64.AppImage", "usr/bin/rw"],
+    "args": ["--data", "{data}", "--cli", "prepare", "--setup", "--game={input:game}", "--eboot={input:eboot}"],
+    "label": "Copying your game and recompiling its code",
+    "done": ["{data}/prepared.txt"],
+    "keeps_copy": true
+  },
+  "start": {
+    "program": ["rw.exe", "Red-Wings-linux-x86_64.AppImage", "usr/bin/rw"],
+    "args": ["--data", "{data}", "--play"]
+  },
+  "config": [
+    {
+      "id": "main",
+      "format": "ini",
+      "file": [{ "path": "{data}/rw.ini" }]
+    }
+  ],
+  "settings": [
+    {"id": "window_mode", "label": "Window mode", "group": "Video", "help": "Windowed, or borderless full screen.",
+     "choices": [{"label": "Windowed", "set": {"video_window": "windowed"}}, {"label": "Borderless", "set": {"video_window": "borderless"}}],
+     "defaults": {"video_window": "windowed"}},
+    {"id": "vsync", "label": "V-Sync", "group": "Video", "help": "Waits for the display before showing each frame, so the picture never tears.",
+     "choices": [{"label": "Off", "set": {"video_vsync": "0"}}, {"label": "On", "set": {"video_vsync": "1"}}],
+     "defaults": {"video_vsync": "1"}},
+    {"id": "render_scale", "label": "Internal resolution", "group": "Video", "help": "1x draws at the PSP's own 480 x 272. 2x draws everything at 960 x 544: sharper, and about twice the work.",
+     "choices": [{"label": "1x", "set": {"video_render_scale": "1"}}, {"label": "2x", "set": {"video_render_scale": "2"}}],
+     "defaults": {"video_render_scale": "1"}},
+    {"id": "aspect", "label": "Picture shape", "group": "Video", "help": "Keep the PSP's shape (30:17, within 1% of 16:9), or fill the whole window.",
+     "choices": [{"label": "Keep shape", "set": {"video_aspect": "fit"}}, {"label": "Fill window", "set": {"video_aspect": "fill"}}],
+     "defaults": {"video_aspect": "fit"}},
+    {"id": "smooth", "label": "Smooth scaling", "group": "Video", "help": "Blends pixels as the picture is scaled up. Off keeps them sharp but uneven in size.",
+     "choices": [{"label": "Off", "set": {"video_smooth": "0"}}, {"label": "On", "set": {"video_smooth": "1"}}],
+     "defaults": {"video_smooth": "1"}},
+    {"id": "master_volume", "label": "Master volume", "group": "Audio", "slider": {"key": "audio_volume", "min": 0, "max": 100, "step": 5, "format": "%g%"},
+     "defaults": {"audio_volume": "100"}}
+  ],
+  "saves": ["{data}/memstick", "{data}/rw.ini"],
+  "folders": {
+    "game": [{ "path": "{data}/games" }],
+    "saves": [{ "path": "{data}/memstick" }],
+    "logs": [{ "path": "{data}/logs" }]
+  },
+  "actions": [
+    { "id": "saves", "label": "Open Saves Folder", "open": "saves" },
+    { "id": "logs", "label": "Open Logs", "open": "logs" }
+  ],
+  "exit_codes": {
+    "0": "ok",
+    "1": "The game couldn't start. The details are in the logs (Open Logs).",
+    "3": "The game isn't set up, or it stopped on something Red Wings can't do yet. Set it up again if it was never set up; otherwise the details are in logs/game_stop.txt (Open Logs)."
+  },
+  "system": {
+    "windows": { "version": "10" },
+    "linux": { "glibc": "2.35" }
+  }
+}

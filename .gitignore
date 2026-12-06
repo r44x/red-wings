@@ -1,0 +1,50 @@
+# --- Never commit game data -------------------------------------------------
+# Red Wings: Final Fantasy IV Complete Collection is bring-your-own-copy. Nothing derived from a dump may enter the repo.
+# PSP: disc images, the files inside them, and anything decrypted from them.
+*.iso
+*.chd
+*.cso
+*.bin
+*.pbp
+*.prx
+*.elf
+*.sfo
+*.pmf
+*.at3
+*.pgd
+*.keys
+keys.txt
+*.7z
+*.zip
+*.rar
+
+# --- Build output -------------------------------------------------------------
+build/
+out/
+.vs/
+.vscode/
+.idea/
+*.user
+compile_commands.json
+
+# --- Repository layout ---------------------------------------------------------
+# games/: the user's dumps and keys (only its README is committed)
+/games/*
+!/games/README.md
+# builds/: rw and rw-tcc (shipped as release artifacts, never committed)
+/builds/
+# recompiled/: extracted and recompiled games, settings, saves and logs (derived from the user's dump)
+/recompiled/
+/rebuild.log
+
+# --- Runtime data (portable mode) --------------------------------------------
+data/
+portable.txt
+!/program/packaging/windows/portable.txt
+*.log
+*.jsonl
+crash-*.txt
+
+# --- Python -------------------------------------------------------------------
+__pycache__/
+*.pyc

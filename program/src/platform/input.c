@@ -1,0 +1,168 @@
+#include "platform/input.h"
+
+#include <SDL3/SDL.h>
+#include <string.h>
+
+static SDL_Gamepad *pad;
+static int keys[INPUT_KEYS];
+static bool by_label, keys_set;
+static bool held_keys[INPUT_KEYS];
+static bool menu_pressed, l3, r3;
+
+void input_configure(const int k[INPUT_KEYS], bool pad_by_label)
+{
+    memcpy(keys, k, sizeof keys);
+    by_label = pad_by_label;
+    keys_set = true;
+}
+
+void input_configure_names(const char *const names[INPUT_KEYS], bool pad_by_label)
+{
+    int k[INPUT_KEYS];
+    for (int i = 0; i < INPUT_KEYS; i++) {
+        SDL_Scancode sc = names[i] && names[i][0] ? SDL_GetScancodeFromName(names[i]) : SDL_SCANCODE_UNKNOWN;
+        k[i] = sc == SDL_SCANCODE_UNKNOWN ? -1 : (int)sc;
+    }
+    input_configure(k, pad_by_label);
+}
+
+/* A gamepad binding: a button, or one direction of an axis (sign -1 / +1). */
+typedef struct { int button, axis, sign; } pad_bind;
+static pad_bind pad_binds[INPUT_KEYS];
+static bool pad_set;
+
+void input_configure_pad(const char *const names[INPUT_KEYS])
+{
+    static const struct { const char *name; int button, axis, sign; } table[] = {
+        {"south", SDL_GAMEPAD_BUTTON_SOUTH, -1, 0}, {"east", SDL_GAMEPAD_BUTTON_EAST, -1, 0},
+        {"west", SDL_GAMEPAD_BUTTON_WEST, -1, 0}, {"north", SDL_GAMEPAD_BUTTON_NORTH, -1, 0},
+        {"lb", SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, -1, 0}, {"rb", SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, -1, 0},
+        {"start", SDL_GAMEPAD_BUTTON_START, -1, 0}, {"back", SDL_GAMEPAD_BUTTON_BACK, -1, 0},
+        {"guide", SDL_GAMEPAD_BUTTON_GUIDE, -1, 0}, {"l3", SDL_GAMEPAD_BUTTON_LEFT_STICK, -1, 0},
+        {"r3", SDL_GAMEPAD_BUTTON_RIGHT_STICK, -1, 0},
+        {"dpad_up", SDL_GAMEPAD_BUTTON_DPAD_UP, -1, 0}, {"dpad_down", SDL_GAMEPAD_BUTTON_DPAD_DOWN, -1, 0},
+        {"dpad_left", SDL_GAMEPAD_BUTTON_DPAD_LEFT, -1, 0}, {"dpad_right", SDL_GAMEPAD_BUTTON_DPAD_RIGHT, -1, 0},
+        {"lt", -1, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, 1}, {"rt", -1, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, 1},
+        {"stick_l_up", -1, SDL_GAMEPAD_AXIS_LEFTY, -1}, {"stick_l_down", -1, SDL_GAMEPAD_AXIS_LEFTY, 1},
+        {"stick_l_left", -1, SDL_GAMEPAD_AXIS_LEFTX, -1}, {"stick_l_right", -1, SDL_GAMEPAD_AXIS_LEFTX, 1},
+        {"stick_r_up", -1, SDL_GAMEPAD_AXIS_RIGHTY, -1}, {"stick_r_down", -1, SDL_GAMEPAD_AXIS_RIGHTY, 1},
+        {"stick_r_left", -1, SDL_GAMEPAD_AXIS_RIGHTX, -1}, {"stick_r_right", -1, SDL_GAMEPAD_AXIS_RIGHTX, 1},
+    };
+    pad_set = names != NULL;
+    if (!names) return;
+    for (int i = 0; i < INPUT_KEYS; i++) {
+        pad_binds[i].button = pad_binds[i].axis = -1;
+        pad_binds[i].sign = 0;
+        for (size_t k = 0; names[i] && k < sizeof table / sizeof table[0]; k++)
+            if (strcmp(names[i], table[k].name) == 0) {
+                pad_binds[i].button = table[k].button;
+                pad_binds[i].axis = table[k].axis;
+                pad_binds[i].sign = table[k].sign;
+            }
+    }
+}
+
+static void open_first_pad(void)
+{
+    int n = 0;
+    SDL_JoystickID *ids = SDL_GetGamepads(&n);
+    if (ids && n > 0) pad = SDL_OpenGamepad(ids[0]);
+    SDL_free(ids);
+}
+
+void input_event(const void *sdl_event)
+{
+    const SDL_Event *e = sdl_event;
+    if (!keys_set) {
+        input_default_keys(keys);
+        keys_set = true;
+    }
+    switch (e->type) {
+    case SDL_EVENT_GAMEPAD_ADDED:
+        if (!pad) pad = SDL_OpenGamepad(e->gdevice.which);
+        break;
+    case SDL_EVENT_GAMEPAD_REMOVED:
+        if (pad && SDL_GetGamepadID(pad) == e->gdevice.which) {
+            SDL_CloseGamepad(pad);
+            pad = NULL;
+            open_first_pad();
+        }
+        break;
+    case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
+    case SDL_EVENT_GAMEPAD_BUTTON_UP:
+        /* L3+R3 opens the overlay (Esc never does: Steam Input maps B to Esc) */
+        if (e->gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK) l3 = e->gbutton.down;
+        if (e->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) r3 = e->gbutton.down;
+        if (l3 && r3 && e->gbutton.down) menu_pressed = true;
+        break;
+    case SDL_EVENT_KEY_DOWN:
+    case SDL_EVENT_KEY_UP:
+        if (e->key.scancode == SDL_SCANCODE_F1 && e->key.down && !e->key.repeat) menu_pressed = true;
+        for (int i = 0; i < INPUT_KEYS; i++)
+            if ((int)e->key.scancode == keys[i]) held_keys[i] = e->key.down;
+        break;
+    default:
+        break;
+    }
+}
+
+/* By position the bottom face button is the console's bottom button whatever its label says. */
+static bool face(SDL_GamepadButton position, SDL_GamepadButton label_button)
+{
+    if (!by_label) return SDL_GetGamepadButton(pad, position);
+    /* by label: find the face button labelled like the console's */
+    for (int b = SDL_GAMEPAD_BUTTON_SOUTH; b <= SDL_GAMEPAD_BUTTON_NORTH; b++) {
+        SDL_GamepadButtonLabel l = SDL_GetGamepadButtonLabel(pad, (SDL_GamepadButton)b);
+        if ((label_button == SDL_GAMEPAD_BUTTON_SOUTH && l == SDL_GAMEPAD_BUTTON_LABEL_A) ||
+            (label_button == SDL_GAMEPAD_BUTTON_EAST && l == SDL_GAMEPAD_BUTTON_LABEL_B) ||
+            (label_button == SDL_GAMEPAD_BUTTON_WEST && l == SDL_GAMEPAD_BUTTON_LABEL_X) ||
+            (label_button == SDL_GAMEPAD_BUTTON_NORTH && l == SDL_GAMEPAD_BUTTON_LABEL_Y))
+            return SDL_GetGamepadButton(pad, (SDL_GamepadButton)b);
+    }
+    return SDL_GetGamepadButton(pad, position);
+}
+
+void input_read(pad_state *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!pad) open_first_pad();
+    for (int i = 0; i < INPUT_KEYS; i++)
+        if (held_keys[i]) out->buttons |= 1u << i;
+    if (pad && pad_set) {
+        /* the overlay's bindings; a stick or trigger counts as pressed past half its travel */
+        for (int i = 0; i < INPUT_KEYS; i++) {
+            const pad_bind *b = &pad_binds[i];
+            bool on = false;
+            if (b->button >= 0) on = SDL_GetGamepadButton(pad, (SDL_GamepadButton)b->button);
+            else if (b->axis >= 0) on = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)b->axis) * b->sign > 16384;
+            if (on) out->buttons |= 1u << i;
+        }
+    } else if (pad) {
+        static const struct { int action; SDL_GamepadButton b; } map[] = {
+            {IN_UP, SDL_GAMEPAD_BUTTON_DPAD_UP}, {IN_DOWN, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+            {IN_LEFT, SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {IN_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+            {IN_L, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {IN_R, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+            {IN_START, SDL_GAMEPAD_BUTTON_START}, {IN_SELECT, SDL_GAMEPAD_BUTTON_BACK},
+        };
+        for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+            if (SDL_GetGamepadButton(pad, map[i].b)) out->buttons |= 1u << map[i].action;
+        if (face(SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_SOUTH)) out->buttons |= 1u << IN_A;
+        if (face(SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_EAST)) out->buttons |= 1u << IN_B;
+        if (face(SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_WEST)) out->buttons |= 1u << IN_X;
+        if (face(SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_NORTH)) out->buttons |= 1u << IN_Y;
+    }
+    if (pad) {
+        out->lx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
+        out->ly = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
+        out->rx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
+        out->ry = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+    }
+    out->menu = menu_pressed;
+    menu_pressed = false;
+}
+
+void input_close(void)
+{
+    if (pad) SDL_CloseGamepad(pad);
+    pad = NULL;
+}

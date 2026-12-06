@@ -1,0 +1,168 @@
+name: Release
+
+# Builds every release download on GitHub's machines and attaches them to the release:
+#   Red-Wings-<version>-windows-x64.zip            data in %APPDATA%\Red-Wings
+#   Red-Wings-<version>-windows-x64-portable.zip   with portable.txt: data next to rw.exe
+#   Red-Wings-<version>-linux-x86_64.AppImage      Linux, glibc 2.35+ (built on Ubuntu 22.04)
+#   Red-Wings-<version>-linux-x86_64.tar.gz        the same folder as the AppImage, for RecompLauncher and others
+#   SHA256SUMS.txt                            checksums of the four
+# Every download carries recomplauncher.json (program/packaging): RecompLauncher's setup and settings for Red-Wings.
+# Runs for every release and pre-release when it's published on GitHub, and again when a pre-release is
+# turned into a full release ("released"): the downloads are rebuilt and replaced (--clobber). Or by
+# hand from Actions: with a tag, it rebuilds that tag's downloads (creating the release if needed: a
+# pre-release while the version is 0.x or has a suffix like v1.1.0-rc1); without one, it only builds (a test run: the files are kept as workflow artifacts and
+# nothing is published). Tags and releases are made only when the project owner asks.
+# No game data is ever involved.
+
+on:
+  release:
+    types: [published, released]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build and attach to (e.g. v0.1.0). Empty: test build, nothing published'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  # the release tag, empty for a test build (by hand, no tag)
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || (github.event_name == 'release' && github.event.release.tag_name || '') }}
+  SRC: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || (github.event_name == 'release' && github.event.release.tag_name || github.ref) }}
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SRC }}
+          submodules: recursive
+      - name: Build and test
+        working-directory: program
+        # The C runtime is linked in (MultiThreaded), so players don't need the Visual C++ runtime.
+        run: |
+          cmake -S . -B build/release -G "Visual Studio 17 2022" -A x64 -DRW_WERROR=ON -DRW_COPY_TO_SOURCE=OFF -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded
+          cmake --build build/release --config Release
+          ctest --test-dir build/release -C Release --output-on-failure
+      - name: Zips
+        shell: bash
+        run: |
+          V="${TAG#v}"; [ -n "$V" ] || V="0.0.0-test"
+          python program/scripts/package_windows.py program/build/release/Release "$V" dist
+      - name: Smoke test
+        shell: bash
+        run: |
+          cd dist
+          for z in *.zip; do 7z x -y -o"t_${z%.zip}" "$z" > /dev/null; done
+          for d in t_*/*/; do
+            "$d/rw-cli.exe" --cli info | head -3
+          done
+          ls t_*-portable/*/portable.txt t_*/*/recomplauncher.json
+          # RecompLauncher's data folder wins over portable.txt
+          for d in t_*-portable/*/; do
+            RECOMPLAUNCHER_DATA="$(cygpath -w "$PWD")\\rl-data" "$d/rw-cli.exe" --cli info | grep -F "rl-data"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SRC }}
+          submodules: recursive
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build python3 libasound2-dev libpulse-dev libx11-dev libxext-dev \
+            libxrandr-dev libxcursor-dev libxfixes-dev libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+            libdrm-dev libgbm-dev libgl1-mesa-dev libgles2-mesa-dev libegl1-mesa-dev libdbus-1-dev \
+            libibus-1.0-dev libudev-dev libpipewire-0.3-dev libwayland-dev libdecor-0-dev wayland-protocols
+      - name: Build and test
+        working-directory: program
+        run: |
+          cmake -S . -B build/release -G Ninja -DCMAKE_BUILD_TYPE=Release -DRW_COPY_TO_SOURCE=OFF
+          cmake --build build/release
+          ctest --test-dir build/release --output-on-failure
+      - name: AppDir
+        run: |
+          B=program/build/release
+          D=AppDir
+          mkdir -p $D/usr/bin $D/usr/share/doc/rw/licenses
+          # Linux has no separate rw-cli (that's a Windows console twin): rw itself takes --cli
+          cp $B/rw $B/rw-tcc $D/usr/bin/
+          cp -r $B/tcc $D/usr/bin/
+          cp LICENSE $D/usr/share/doc/rw/
+          cp program/packaging/recomplauncher.json $D/
+          cp libs/SDL/LICENSE.txt $D/usr/share/doc/rw/licenses/SDL3-LICENSE.txt
+          cp libs/tinycc/COPYING $D/usr/share/doc/rw/licenses/TinyCC-COPYING
+          cp libs/fonts/OFL-*.txt $D/usr/share/doc/rw/licenses/
+          cp libs/kenney/License.txt $D/usr/share/doc/rw/licenses/Kenney-License.txt
+          cp README.md $D/usr/share/doc/rw/
+          # the icon: the launcher's header tile with overlay.json's initials, drawn by the build tool
+          $B/rw-ovtool icon program/overlay.json $D/rw.png 256
+          printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Red Wings' \
+            'Comment=Final Fantasy IV: The Complete Collection on PC (bring your own disc)' \
+            'Exec=rw' 'Icon=rw' 'Categories=Game;' 'Terminal=false' > $D/rw.desktop
+          ln -s usr/bin/rw $D/AppRun
+      - name: AppImage and tarball
+        run: |
+          wget -q https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          chmod +x appimagetool-x86_64.AppImage
+          V="${TAG#v}"; [ -n "$V" ] || V="0.0.0-test"
+          mkdir -p dist
+          ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 ./appimagetool-x86_64.AppImage AppDir "dist/Red-Wings-$V-linux-x86_64.AppImage"
+          # the same folder as a tarball, under one top folder (links kept)
+          cp -a AppDir "Red-Wings-$V-linux-x86_64"
+          tar -czf "dist/Red-Wings-$V-linux-x86_64.tar.gz" --owner=0 --group=0 "Red-Wings-$V-linux-x86_64"
+      - name: Smoke test
+        run: |
+          A=$(ls dist/*.AppImage)
+          chmod +x "$A"
+          APPIMAGE_EXTRACT_AND_RUN=1 "$A" --cli help | head -5
+          APPIMAGE_EXTRACT_AND_RUN=1 "$A" --cli info | head -3
+          # the way RecompLauncher runs it: unpacked, from another folder, APPIMAGE unset, data in {data}
+          "$PWD/$A" --appimage-extract > /dev/null
+          test -f squashfs-root/recomplauncher.json
+          (cd /tmp && env -u APPIMAGE APPDIR="$OLDPWD/squashfs-root" "$OLDPWD/squashfs-root/AppRun" --data /tmp/rl-data --cli info)
+          test -d /tmp/rl-data/logs && ! test -e squashfs-root/usr/bin/data
+          # the setup step with no disc and nothing built before: exits 1 with the reason last
+          if (cd /tmp && env -u APPIMAGE "$OLDPWD/squashfs-root/AppRun" --data /tmp/rl-data --cli prepare); then exit 1; fi
+          mkdir t && tar -xzf dist/*.tar.gz -C t && t/*/usr/bin/rw --data /tmp/rl-data2 --cli info | head -2
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
+
+  publish:
+    needs: [windows, linux]
+    if: ${{ github.event_name == 'release' || inputs.tag != '' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          cd dist
+          sha256sum *.zip *.AppImage *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attach to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            PRE=""; case "$TAG" in v0.*|*-*) PRE="--prerelease" ;; esac
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" $PRE --title "Red-Wings ${TAG#v}" \
+              --notes "Built automatically from $TAG. Downloads: Windows zip, Windows portable zip, Linux AppImage and tarball; checksums in SHA256SUMS.txt. This download contains no game data. Red-Wings is an independent fan project, not affiliated with, endorsed by or sponsored by the game's publishers or the console's maker."
+          fi
+          gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"

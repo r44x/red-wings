@@ -1,0 +1,3 @@
+This file turns on portable mode: Red Wings keeps its recompiled games, saves, settings and
+logs in the "data" folder next to rw.exe instead of %APPDATA%\Red Wings.
+Delete it to use %APPDATA%\Red Wings instead.

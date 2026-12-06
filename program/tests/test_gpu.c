@@ -1,0 +1,236 @@
+/* The GE rasterizer (gpu/raster.c) on hand-built commands and vertices (command numbers and
+   argument packing from pspsdk's gu sources and pspgu.h): the stencil test in the framebuffer's
+   alpha bits, per-vertex lighting (ambient, diffuse, specular, a reversed normal, separate
+   specular after the texture), and the same picture drawn on one thread and on several. No game
+   data. */
+#include "test.h"
+
+#include "gpu/raster.h"
+#include "machine/hle.h"
+
+#include <stdlib.h>
+
+#define FB 0x04000000u       /* VRAM: a 512-wide RGBA8 framebuffer */
+#define VERTS 0x08900000u
+#define TEX 0x08A00000u
+
+static psp *p;
+
+static uint32_t fl(float f)
+{
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    return b >> 8;           /* the GE's 24-bit floats: the top 24 bits of an IEEE single */
+}
+
+static void cmd(raster *r, uint32_t c, uint32_t arg) { raster_command(r, c, arg & 0xFFFFFFu); }
+
+static void target(raster *r)
+{
+    cmd(r, 0x9C, FB & 0xFFFFFF);
+    cmd(r, 0x9D, 512);
+    cmd(r, 0xD2, 3);                     /* RGBA8 */
+    cmd(r, 0xD4, 0);
+    cmd(r, 0xD5, 479 | 271u << 10);      /* scissor: the whole screen */
+}
+
+static uint32_t *fb(void) { return (uint32_t *)psp_ptr(p, FB, 512 * 272 * 4); }
+
+static uint32_t pixel(int x, int y)
+{
+    uint32_t v;
+    memcpy(&v, (uint8_t *)fb() + ((size_t)y * 512 + (size_t)x) * 4, 4);
+    return v;
+}
+
+static void put16(uint8_t *b, int v) { b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); }
+static void put32(uint8_t *b, uint32_t v) { memcpy(b, &v, 4); }
+static void putf(uint8_t *b, float f) { memcpy(b, &f, 4); }
+
+/* A through-mode sprite (colour 8888, 16-bit positions: 12 bytes a vertex). */
+static void sprite(raster *r, int x0, int y0, int x1, int y1, uint32_t abgr)
+{
+    uint8_t *v = psp_ptr(p, VERTS, 24);
+    memset(v, 0, 24);
+    put32(v, abgr); put16(v + 4, x0); put16(v + 6, y0);
+    put32(v + 12, abgr); put16(v + 16, x1); put16(v + 18, y1);
+    cmd(r, 0x12, 7u << 2 | 2u << 7 | 1u << 23);
+    r->vaddr = VERTS;
+    cmd(r, 0x04, 6u << 16 | 2);
+}
+
+static void test_stencil(void)
+{
+    raster r;
+    raster_init(&r, p);
+    target(&r);
+    /* the left half holds stencil 0xF4, the right half 0 */
+    for (int y = 0; y < 272; y++)
+        for (int x = 0; x < 480; x++) fb()[y * 512 + x] = x < 240 ? 0xF4102030u : 0x00102030u;
+    cmd(&r, 0x24, 1);                                 /* stencil test on */
+    cmd(&r, 0xDC, 2 | 0xF4u << 8 | 0xFFu << 16);      /* EQUAL 0xF4, mask 0xFF */
+    cmd(&r, 0xDD, 4 | 0u << 8 | 2u << 16);            /* fail INCR, depth fail KEEP, pass REPLACE */
+    sprite(&r, 0, 0, 480, 272, 0x800000FFu);          /* red, alpha 0x80 */
+    raster_lists_done(&r);
+    CHECK(pixel(100, 100) == 0xF40000FFu);            /* passed: drawn, the stencil replaced by the reference */
+    CHECK(pixel(300, 100) == 0x01102030u);            /* failed: colour kept, the stencil incremented */
+    sprite(&r, 0, 0, 480, 272, 0x800000FFu);
+    raster_lists_done(&r);
+    CHECK(pixel(300, 100) == 0x02102030u);
+    /* without the test the fragment's alpha is written */
+    cmd(&r, 0x24, 0);
+    sprite(&r, 0, 0, 10, 10, 0x8000FF00u);
+    raster_lists_done(&r);
+    CHECK(pixel(5, 5) == 0x8000FF00u);
+    /* a 5551 target has a 1-bit stencil: INVERT flips it */
+    cmd(&r, 0xD2, 1);
+    memset(fb(), 0, 512 * 4);
+    cmd(&r, 0x24, 1);
+    cmd(&r, 0xDC, 1 | 0u << 8 | 0xFFu << 16);         /* ALWAYS */
+    cmd(&r, 0xDD, 0 | 0u << 8 | 3u << 16);            /* pass INVERT */
+    sprite(&r, 0, 0, 4, 1, 0x000000FFu);
+    raster_lists_done(&r);
+    CHECK((((uint16_t *)fb())[0] & 0x801F) == 0x801F);   /* red, and the stencil bit set */
+    raster_free(&r);
+}
+
+static void identity(raster *r, uint32_t start, uint32_t data, int n)
+{
+    cmd(r, start, 0);
+    for (int i = 0; i < n; i++) {
+        int row = n == 16 ? i / 4 : i / 3, col = n == 16 ? i % 4 : i % 3;
+        cmd(r, data, fl(row == col ? 1.0f : 0.0f));
+    }
+}
+
+/* A lit triangle over the screen's centre, its normal facing +z, light 0 from +z. */
+static uint32_t lit(raster *r, bool reverse, uint32_t light_type)
+{
+    uint8_t *v = psp_ptr(p, VERTS, 72);
+    static const float pos[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.0f, 0.5f}};
+    for (int i = 0; i < 3; i++) {
+        putf(v + 24 * i, 0); putf(v + 24 * i + 4, 0); putf(v + 24 * i + 8, 1);   /* normal */
+        putf(v + 24 * i + 12, pos[i][0]); putf(v + 24 * i + 16, pos[i][1]); putf(v + 24 * i + 20, 0);
+    }
+    memset(fb(), 0, 512 * 272 * 4);
+    cmd(r, 0x51, reverse);
+    cmd(r, 0x5F, light_type);
+    cmd(r, 0x12, 3u << 5 | 3u << 7);    /* float normals and positions */
+    r->vaddr = VERTS;
+    cmd(r, 0x04, 3u << 16 | 3);
+    raster_lists_done(r);
+    return pixel(240, 136);
+}
+
+static void test_lighting(void)
+{
+    raster r;
+    raster_init(&r, p);
+    target(&r);
+    identity(&r, 0x3A, 0x3B, 12);
+    identity(&r, 0x3C, 0x3D, 12);
+    identity(&r, 0x3E, 0x3F, 16);
+    cmd(&r, 0x42, fl(240)); cmd(&r, 0x43, fl(-136)); cmd(&r, 0x44, fl(0));
+    cmd(&r, 0x45, fl(240)); cmd(&r, 0x46, fl(136)); cmd(&r, 0x47, fl(0));
+    cmd(&r, 0x4C, 0); cmd(&r, 0x4D, 0);
+    cmd(&r, 0x50, 1);
+    cmd(&r, 0x17, 1);                                  /* lighting */
+    cmd(&r, 0x18, 1);                                  /* light 0 */
+    cmd(&r, 0x63, fl(0)); cmd(&r, 0x64, fl(0)); cmd(&r, 0x65, fl(1));
+    cmd(&r, 0x8F, 0); cmd(&r, 0x90, 0x808080); cmd(&r, 0x91, 0x404040);
+    cmd(&r, 0x5C, 0x202020); cmd(&r, 0x5D, 0xFF);      /* global ambient */
+    cmd(&r, 0x53, 0);                                  /* no colour from the vertex */
+    cmd(&r, 0x54, 0);
+    cmd(&r, 0x55, 0xFFFFFF); cmd(&r, 0x58, 0xFF);      /* material ambient */
+    cmd(&r, 0x56, 0xFFFFFF);                           /* material diffuse */
+    cmd(&r, 0x57, 0xFFFFFF);                           /* material specular */
+    cmd(&r, 0x5B, fl(0));                              /* specular power 0: N.H^0 = 1 */
+    CHECK(lit(&r, false, 0u << 8 | 0) == 0xFFA0A0A0u);   /* directional, ambient and diffuse: 0x20 + 0x80 */
+    CHECK(lit(&r, true, 0u << 8 | 0) == 0xFF202020u);    /* the normal reversed: ambient alone */
+    CHECK(lit(&r, false, 0u << 8 | 1) == 0xFFE0E0E0u);   /* diffuse and specular: + 0x40 */
+    /* the light's own ambient colour counts only for kind 0 (ambient and diffuse) */
+    cmd(&r, 0x8F, 0x404040);
+    CHECK(lit(&r, false, 0u << 8 | 0) == 0xFFE0E0E0u);   /* 0x20 + 0x40 + 0x80 */
+    CHECK(lit(&r, false, 0u << 8 | 1) == 0xFFE0E0E0u);   /* diffuse and specular: no ambient, + 0x40 specular */
+    cmd(&r, 0x8F, 0);
+    cmd(&r, 0x58, 0x80);
+    CHECK(lit(&r, false, 0u << 8 | 0) >> 24 == 0x80);    /* alpha: the material's */
+    cmd(&r, 0x58, 0xFF);
+    /* separate specular (LIGHT_MODE 1) on a textured triangle: the lit colour 0xA0 modulated by a
+       grey 0x80 texture (0x50), then the specular 0x40 added after it (0x90); added before the
+       texture it would give (0xE0 x 0x80) / 255 = 0x70 */
+    {
+        uint8_t *v = psp_ptr(p, VERTS, 96);
+        uint8_t *tex = psp_ptr(p, TEX, 4 * 4 * 4);
+        static const float pos[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.0f, 0.5f}};
+        for (int i = 0; i < 16; i++) put32(tex + 4 * i, 0xFF808080u);
+        for (int i = 0; i < 3; i++) {
+            uint8_t *e = v + 32 * i;
+            putf(e, 0.5f); putf(e + 4, 0.5f);                                 /* texture coordinates */
+            putf(e + 8, 0); putf(e + 12, 0); putf(e + 16, 1);                 /* normal */
+            putf(e + 20, pos[i][0]); putf(e + 24, pos[i][1]); putf(e + 28, 0);
+        }
+        memset(fb(), 0, 512 * 272 * 4);
+        cmd(&r, 0x51, 0);
+        cmd(&r, 0x5F, 0u << 8 | 1);                     /* directional, diffuse and specular */
+        cmd(&r, 0x5E, 1);                               /* separate specular */
+        cmd(&r, 0x1E, 1);                               /* texture on: 4x4 RGBA8, modulate */
+        cmd(&r, 0xA0, TEX & 0xFFFFFF); cmd(&r, 0xA8, 4 | (TEX >> 24) << 16);
+        cmd(&r, 0xB8, 2 | 2u << 8); cmd(&r, 0xC3, 3); cmd(&r, 0xC2, 0); cmd(&r, 0xC9, 0);
+        cmd(&r, 0x12, 3u | 3u << 5 | 3u << 7);         /* float texture coordinates, normals, positions */
+        r.vaddr = VERTS;
+        cmd(&r, 0x04, 3u << 16 | 3);
+        raster_lists_done(&r);
+        CHECK((pixel(240, 136) & 0xFFFFFF) == 0x909090u);
+        cmd(&r, 0x1E, 0);
+        cmd(&r, 0x5E, 0);
+    }
+    raster_free(&r);
+}
+
+/* Overlapping translucent triangles all over the screen: one thread and four give the same. */
+static void test_threads(void)
+{
+    static uint32_t one[512 * 272];
+    const int n = 400;
+    uint8_t *v = psp_ptr(p, VERTS, (uint32_t)n * 3 * 12);
+    uint32_t seed = 12345;
+    for (int i = 0; i < n * 3; i++) {
+        seed = seed * 1103515245u + 12345u;
+        put32(v + 12 * i, (seed >> 8) | 0x40000000u);
+        seed = seed * 1103515245u + 12345u;
+        put16(v + 12 * i + 4, (int)(seed >> 16) % 520 - 20);
+        seed = seed * 1103515245u + 12345u;
+        put16(v + 12 * i + 6, (int)(seed >> 16) % 300 - 14);
+        put16(v + 12 * i + 8, 0);
+    }
+    for (int t = 0; t < 2; t++) {
+        raster r;
+        raster_init(&r, p);
+        r.threads = t == 0 ? 1 : 4;
+        target(&r);
+        cmd(&r, 0x50, 1);
+        cmd(&r, 0x21, 1);                              /* blending: alpha, 1 - alpha */
+        cmd(&r, 0xDF, 2 | 3u << 4);
+        memset(fb(), 0, 512 * 272 * 4);
+        cmd(&r, 0x12, 7u << 2 | 2u << 7 | 1u << 23);
+        r.vaddr = VERTS;
+        cmd(&r, 0x04, 3u << 16 | (uint32_t)(n * 3));
+        raster_lists_done(&r);
+        if (t == 0) memcpy(one, fb(), sizeof one);
+        else CHECK(memcmp(one, fb(), sizeof one) == 0);
+        CHECK(r.pixels > 100000);
+        raster_free(&r);
+    }
+}
+
+int main(void)
+{
+    p = psp_create();
+    if (!p) return 1;
+    test_stencil();
+    test_lighting();
+    test_threads();
+    psp_destroy(p);
+    TEST_DONE();
+}
