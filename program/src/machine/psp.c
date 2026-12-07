@@ -6,6 +6,7 @@
 
 #include "core/log.h"
 #include "cpu/allegrex_ops.h"
+#include "games/fixes.h"
 #include "machine/hle.h"
 
 #include <stdlib.h>
@@ -98,6 +99,7 @@ bool psp_load(psp *p, const uint8_t *elf, size_t n, const char *dump, const char
     uint32_t path_addr = PSP_RAM_BASE + 0x200u, prio = 0x20, stack = 0x40000, attr = 0x80000000u;
     uint32_t uid;
     if (!prx_load(c, elf, n, PSP_LOAD_BASE, &p->mod, err, cap)) return false;
+    fixes_apply(c, p->mod.seg_addr[0], p->mod.end);   /* before anything reads or recompiles the code */
     if (dump && dump[0]) {
         if (!psp_disc_open(&p->disc, dump, err, cap)) return false;
         p->have_disc = true;

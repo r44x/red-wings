@@ -76,6 +76,7 @@ add_library(rw_core STATIC
   src/formats/psmf.c
   src/formats/psp_elf.c
   src/formats/png_read.c
+  src/games/fixes.c
   src/games/library.c
   src/games/versions.c
   src/cpu/allegrex.c

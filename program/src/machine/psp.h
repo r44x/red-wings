@@ -187,8 +187,6 @@ struct psp {
     char msg_text[512];         /* UTF-8, as the game gave it (or the error's text) */
     bool msg_yesno, msg_default_no;
     uint32_t msg_button;        /* buttonPressed when it finishes: 1 Yes / OK, 2 No */
-    uint64_t sd_made_vblank;    /* when the game last made a new save folder (MAKEDATA) */
-    uint64_t msg_skip_until;    /* the first save's notice: the game's message after it is skipped up to here */
 
     /* display */
     uint32_t fb_addr, fb_width, fb_format;

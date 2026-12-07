@@ -332,35 +332,20 @@ static void savedata_shutdown_start(psp *p) { dlg_shutdown(p, DLG_SAVEDATA); }
    OK, 2 No).
    Headless (no window), every dialog is answered at once as the player confirming it (Yes / OK), so
    the routes run the same every time. With the game window (msg_window) it waits until the window
-   shows it and the player answers (psp_msg_answer).
-   One pair is skipped even then: the first save on a new Memory Stick, where the game itself shows
-   "error 0x80110327" and "Save data failed to load" right after making its system data, as on a PSP
-   (DESIGN.md, "Known gaps"); the save then works, so the notice only alarms. Skipped: an error
-   dialog of 0x80110327 within 15 seconds of the game making a new save folder, and the one message
-   without Yes / No that follows it within 5 seconds. */
+   shows it and the player answers (psp_msg_answer). (The save screen's "error 0x80110327" and "Save
+   data failed to load" before the first save to a slot no longer come: games/fixes.c.) */
 static void msg_dialog_init_start(psp *p)
 {
     uint32_t a = ARG(0), size = psp_r32(p, a), mode = psp_r32(p, a + 0x34), err = psp_r32(p, a + 0x38);
     uint32_t opts = size >= 0x240 ? psp_r32(p, a + 0x23C) : 0;
-    bool skip_next = p->msg_skip_until && p->vblanks < p->msg_skip_until;
     if (mode == 0) snprintf(p->msg_text, sizeof p->msg_text, "An error has occurred.\n(error 0x%08X)", err);
     else psp_str(p, a + 0x3C, p->msg_text, sizeof p->msg_text);
     p->msg_yesno = mode != 0 && (opts & 0x10);
     p->msg_default_no = p->msg_yesno && (opts & 0x100);
     p->msg_button = 1;
-    p->msg_skip_until = 0;
     if (mode == 0) LOGI(SUB_MACHINE, "message dialog: error 0x%08X", err);
     else LOGI(SUB_MACHINE, "message dialog (options 0x%X): %s", opts, p->msg_text);
-    if (p->msg_window) {
-        if (mode == 0 && err == 0x80110327u && p->sd_made_vblank && p->vblanks - p->sd_made_vblank < 900) {
-            LOGI(SUB_MACHINE, "message dialog: the first save's notice, not shown (the save goes on)");
-            p->msg_skip_until = p->vblanks + 300;
-        } else if (skip_next && !p->msg_yesno) {
-            LOGI(SUB_MACHINE, "message dialog: the game's message after the first save's notice, not shown");
-        } else {
-            p->msg_waiting = 1;
-        }
-    }
+    if (p->msg_window) p->msg_waiting = 1;
     dlg_start(p, DLG_MSG);
     hle_ret(p, 0);
 }
