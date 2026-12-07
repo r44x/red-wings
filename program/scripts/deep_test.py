@@ -189,7 +189,20 @@ def scenarios():
         # soldiers); ends in the inn at the counter (15,8)
         'kaipo': (30000, 500, 13000, LOAD, THREE,
                   {'from': 'mist', 'draw_from': 12900, 'walk': [(4500, KAIPO)], 'end_at': (15, 8)}),
+        # the collection's second and third games, from the same menu: Interlude's opening (the Lunar
+        # Whale's crystal room, "I've found it") to Cecil's room in Baron, where it gives control
+        'interlude': (9000, 500, 4500, other_game(1), THREE, {'draw_from': 4200}),
+        # The After Years: the prologue's text, the title of Ceodore's Tale, the world map and the Red
+        # Wings' airship deck
+        'afteryears': (12000, 500, 4500, other_game(2), THREE, {'draw_from': 4200}),
     }
+
+
+def other_game(downs):
+    """Start, Down `downs` times on the collection menu, confirm, New Game (where the cursor starts) and
+    confirm pulses through the opening."""
+    return (presses([2400], START) + presses([2600 + 40 * i for i in range(downs)], DOWN) + presses([2700, 4200], OK) +
+            mash(4300, 12000, OK, 24))
 
 
 # PSP title ID: the name "--cli scan" gives the version
