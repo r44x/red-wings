@@ -515,7 +515,9 @@ static void vfpu6(alg_cpu *c, uint32_t inst)   /* 0x3C: matrices, vrot, vcrsp/vq
     case 7:
         if ((inst >> 21) & 1) {   /* vrot: cos and sin of the angle in quarter turns, placed by imm5 */
             uint32_t imm = (inst >> 16) & 31;
-            int si = (int)(imm & 3), ci = (int)((imm >> 2) & 3);
+            /* cosine's lane in bits 0-1, sine's in 2-3: the game's pairs (imm 4 with 17, 9 with 22, 24
+               with 2) form rotation columns only this way round (DESIGN.md, "vrot") */
+            int ci = (int)(imm & 3), si = (int)((imm >> 2) & 3);
             float ang, sn, cs;
             read_src(c, VS, 1, &ang, PFXS);
             sn = qsin(ang);

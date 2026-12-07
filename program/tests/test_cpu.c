@@ -7,6 +7,7 @@
 #include "cpu/allegrex_ops.h"
 #include "machine/prx.h"
 
+#include <math.h>
 #include <stdint.h>
 
 enum { ZERO = 0, V0 = 2, A0 = 4, T0 = 8, T1, T2, T3, T4, T5, S0 = 16, SP = 29, RA = 31 };
@@ -344,6 +345,13 @@ static void test_vfpu(void)
     /* vcmp.s EQ then bvt 0: taken, its delay slot runs */
     VRUN(d2, VOP(0x6C000001u, 0, 0, 0, 0), 0x49010002u, I(0x09, ZERO, T0, 1), I(0x09, ZERO, T1, 1), BRK);
     CHECK(cpu.r[T0] == 1 && cpu.r[T1] == 0 && (cpu.vctl[3] & 0x31) == 0x31);
+    /* vrot: the cosine's lane is imm bits 0-1, the sine's bits 2-3, bit 4 negates the sine (the game's
+       pairs, imm 4 with 17, make a rotation's two columns this way) */
+    VRUN(d3, I(0x0F, 0, A0, 0x0880), LVQ(0, A0, 128),
+         VOP(0xF3A00000u, 1, 2 << 5, 4, VQ),                /* vrot.q C010, S002 (angle 0), [c, s, 0, 0] */
+         VOP(0xF3A00000u, 2, 0, 17, VQ), BRK);              /* vrot.q C020, S000 (angle 1), [-s, c, 0, 0] */
+    CHECK(vf(4) == 1.0f && vf(5) == 0.0f && vf(6) == 0.0f && vf(7) == 0.0f);
+    CHECK(vf(8) == -1.0f && fabsf(vf(9)) < 1e-6f && vf(10) == 0.0f && vf(11) == 0.0f);
 }
 
 int main(void)

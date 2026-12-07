@@ -410,7 +410,7 @@ static bool save_frame(psp *p, const char *path)
 /* boot's per-vblank hook: screenshots (--shots every, --shot-from first) to <data>/shots/vNNNNNN.png,
    and scripted pad input (--input "from-to:MASK,..." in vblanks, PSP_CTRL_* bits in hex). */
 #define MAX_PRESSES 512
-typedef struct { uint64_t t; int nleg; char dir[64]; int to[64]; } walk_plan;   /* --walk */
+typedef struct { uint64_t t; int nleg; bool started; char dir[64]; int to[64]; } walk_plan;   /* --walk */
 /* a game state: every word at addr, masked by mask, non-zero (zero when the condition is negated) */
 typedef struct { int n; uint32_t addr[4], mask[4]; bool zero[4]; } state_test;
 
@@ -471,23 +471,40 @@ static uint32_t walk_buttons(boot_hook *h, const psp *p)
     h->last_y = y;
     while (h->cur_walk < h->nwalk) {
         walk_plan *w = &h->walk[h->cur_walk];
+        if (h->clock < w->t) return 0;   /* the next walk waits for its clock */
+        if (!w->started) {
+            /* the tile last seen is from before this walk (a scene may have moved the player since):
+               not a map change */
+            w->started = true;
+            jumped = false;
+            h->still = 0;
+        }
         if (h->cur_leg >= w->nleg) {
             h->cur_walk++;
             h->cur_leg = 0;
             continue;
         }
         char d = w->dir[h->cur_leg];
+        /* a lowercase leg is exact: a step too far (a battle that starts as a step ends can add one)
+           is walked back */
+        bool exact = d >= 'a';
+        if (exact) d = (char)(d - 'a' + 'A');
         int pos = d == 'U' || d == 'D' ? y : x, sign = d == 'U' || d == 'L' ? -1 : 1;
         int left = (w->to[h->cur_leg] - pos) * sign;   /* steps still to take */
         /* a leg ends on its tile, on a map change, or against a wall (no step for a second) */
-        if ((left <= 0 && !stepping) || jumped || h->still > 60) {
+        if (((exact ? left == 0 : left <= 0) && !stepping) || jumped || h->still > 60) {
             h->cur_leg++;
             h->still = 0;
             jumped = false;
             continue;
         }
         /* the step under way lands on the target: let go, or the game starts one more */
-        if (left <= 0 || (left == 1 && stepping)) return h->walk_hold;
+        if (exact && left < 0) {   /* back the other way */
+            if (left == -1 && stepping) return h->walk_hold;
+            d = d == 'U' ? 'D' : d == 'D' ? 'U' : d == 'L' ? 'R' : 'L';
+        } else if (left <= 0 || (left == 1 && stepping)) {
+            return h->walk_hold;
+        }
         return h->walk_hold | (d == 'U' ? 0x10u : d == 'R' ? 0x20u : d == 'D' ? 0x40u : 0x80u);
     }
     return 0;
@@ -612,6 +629,9 @@ static void boot_vblank(psp *p, void *user)
             const uint8_t *m = p->ram + (h->watch - PSP_RAM_BASE);
             printf("watch v%06llu %08X:", (unsigned long long)p->vblanks, h->watch);
             for (int i = 0; i < 16; i++) printf(" %02X", m[i]);
+            /* the input timeline's clock (it only runs while the player has control under --free):
+               where a scripted walk after a scene has to start */
+            if (h->free.n) printf(" clock %llu", (unsigned long long)h->clock);
             printf("\n");
         }
     }
@@ -720,7 +740,7 @@ static int cmd_boot(int argc, char **argv)
             q += used;
             while (ok && *q) {
                 int to;
-                if (w->nleg >= 64 || !*q || !strchr("UDLR", *q) || sscanf(q + 1, "%d%n", &to, &used) != 1) { ok = false; break; }
+                if (w->nleg >= 64 || !*q || !strchr("UDLRudlr", *q) || sscanf(q + 1, "%d%n", &to, &used) != 1) { ok = false; break; }
                 w->dir[w->nleg] = *q;
                 w->to[w->nleg++] = to;
                 q += 1 + used;
@@ -1036,6 +1056,7 @@ static void help(void)
            "                       ends on a map change or against a wall), steered by the tile\n"
            "                       at --walker's tile (x, y as u16) and its step byte (non-zero\n"
            "                       while a step is under way), MASK held too\n");
+    printf("                       (u137: exact, a step too far is walked back)\n");
     /* two strings: C99 promises only 4095 characters in one */
     printf("  recompile <ver|elf> [--recomp-dir d]\n"
            "                       the game's code as C, built by rw-tcc into\n"

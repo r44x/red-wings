@@ -165,6 +165,39 @@ VILLAGE = ['R96', 'U106', 'R200', 'D14', 'U13', 'R13', 'D18', 'R20', 'U13', 'R28
 # from (108,105) up the gap at x 109 to the desert at row 96, east to x 130 and north into Kaipo by the oasis
 # (130,91); through its gate the inn scene starts by itself (Cecil carries Rydia in; the night, the General)
 KAIPO = ['U104', 'R109', 'U96', 'R130', 'U80', 'U21']
+
+
+def patient(legs, n=4):
+    """Each leg but the last n times over: a leg already reached ends at once, so a townsperson in the way
+    (a leg also ends after a second without a step) holds Cecil up to n seconds instead of sending him
+    on to the next leg from the wrong tile. The last leg (through a door: a map change) once."""
+    return [l for leg in legs[:-1] for l in [leg] * n] + legs[-1:]
+
+
+def exact(legs):
+    """Lowercase legs walk back a step too far (a random battle that starts as a step ends can add one);
+    the last leg (into a cave: a map change) stays as it is."""
+    return [l.lower() for l in legs[:-1]] + legs[-1:]
+
+
+# After the night attack (2026-12-07, DESIGN.md "Scripted walking"): from the inn's counter (15,8) out of its
+# door (21,13) to Kaipo at (15,14); Rosa's house is the door at (29,9) (the kitchen; her room is up the
+# corridor, and stepping in starts her scene, which takes Cecil to her bed at (7,4)); out again at (29,10),
+# down through the town to its way out (16,27), past wandering townspeople (patient legs).
+INN_OUT = patient(['R19', 'D10', 'R21', 'D20'])
+TO_ROSA = patient(['R19', 'U13', 'R22', 'U12', 'R25', 'U11', 'R29', 'U0'])
+ROSA_OUT = patient(['D5', 'L5', 'D30'])
+KAIPO_OUT = patient(['L24', 'D12', 'L19', 'D14', 'L17', 'D21', 'L16', 'D30'])
+# the world map from Kaipo (130,92) north-east through the desert to the Underground Waterway's cave at
+# (143,70) (tile 0x40, terrain class 6: DESIGN.md "Scripted walking")
+TO_WATERWAY = exact(['R131', 'U91', 'R132', 'U77', 'R135', 'U76', 'R138', 'U75', 'R139', 'U73', 'R140', 'U71', 'R143', 'U60'])
+# in the cave from (26,29) along the bottom and up the ladder at x 7 to Tellah, who stands at its top (7,15);
+# confirm there and he joins ("Return to Kaipo! Begone!" until Rosa's scene has been seen)
+TO_TELLAH = exact(['U28', 'L21', 'U26', 'L19', 'U25', 'L15', 'U23', 'L14', 'U22', 'L7', 'U16']) + ['U16']
+# the clock values of these walks: each one after the scene before it (the inn's night ends at clock 8073 on
+# USA, Rosa's scene at 8358)
+ROSA_WALKS = [(4500, KAIPO), (8300, INN_OUT), (8320, TO_ROSA), (8330, ['U6']), (8370, ROSA_OUT), (8380, KAIPO_OUT),
+              (8390, TO_WATERWAY), (8460, TO_TELLAH)]
 LOAD = OPENING + presses([3400, 3700, 4000, 4300], OK)
 # the timeline's clock reaches this only while the player has control, after the walk: from there it runs
 # every vblank, for the menu (which the control test takes for a scene)
@@ -189,6 +222,10 @@ def scenarios():
         # soldiers); ends in the inn at the counter (15,8)
         'kaipo': (30000, 500, 13000, LOAD, THREE,
                   {'from': 'mist', 'draw_from': 12900, 'walk': [(4500, KAIPO)], 'end_at': (15, 8)}),
+        # from the same memory stick: Kaipo again, then out of the inn to Rosa's sickbed, out of the town and
+        # across the desert to the Underground Waterway, where Tellah joins on the ladder (7,16)
+        'waterway': (90000, 1000, 80000, LOAD + mash(8470, 8650, OK, 24), THREE,
+                     {'from': 'kaipo', 'draw_from': 79900, 'walk': ROSA_WALKS, 'end_at': (7, 16)}),
         # the collection's second and third games, from the same menu: Interlude's opening (the Lunar
         # Whale's crystal room, "I've found it") to Cecil's room in Baron, where it gives control
         'interlude': (9000, 500, 4500, other_game(1), THREE, {'draw_from': 4200}),
@@ -596,7 +633,7 @@ def main():
     t0 = time.time()
     results = {v: {'scenarios': {}} for v in ready}
     # in waves: a scenario that starts from another one's memory stick runs after it (save, then load and
-    # mist, then kaipo)
+    # mist, then kaipo, then waterway)
     def depth(n):
         f = options(scenarios()[n]).get('from')
         return depth(f) + 1 if f else 0
