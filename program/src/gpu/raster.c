@@ -834,6 +834,43 @@ static void fragment(ctx *x, int px, int py, const float *c, const float *s, flo
 
 /* ---- primitives in screen space ---- */
 
+/* A sprite that only copies texels: nearest 8888 texels, not swizzled, modulated by or replacing the
+   vertex colour, with no tests, blending, write masks or specular, into an 8888 target. The movies
+   are drawn so (fifteen 32-pixel strips a frame, 1:1). The same arithmetic as fragment_i, without
+   its per-pixel checks: about five times faster. */
+static bool plain_copy(const ctx *x)
+{
+    return x->tex && !x->linear && x->tfmt == 3 && !x->tswz && (x->tfx == 0 || x->tfx == 3) && !x->dbl && !x->sep &&
+           !x->atest && !x->ztest && !x->ste && !x->blend && !x->cmask && !x->amaskw && x->fbfmt == 3 && x->fbbpp == 4;
+}
+
+static void sprite_copy(ctx *x, const int *col, int ix0, int ix1, int iy0, int iy1, float x0, float y0, float u0,
+                        float v0, float du, float dv)
+{
+    bool mod = x->tfx == 0;
+    for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
+        float v = v0 + ((float)py + 0.5f - y0) * dv;
+        const uint8_t *trow = x->tbase + (size_t)wrap(ifloor(v), x->th, x->clamp_v) * x->tstride;
+        uint8_t *fp = x->fb + ((size_t)py * (size_t)x->fbw + (size_t)ix0) * 4;
+        for (int px = ix0; px <= ix1; px++, fp += 4) {
+            int tx = wrap(ifloor(u0 + ((float)px + 0.5f - x0) * du), x->tw, x->clamp_u);
+            uint32_t t = rd_u32(trow + (size_t)tx * 4), out;
+            if (mod) {
+                out = div255((uint32_t)col[0] * (t & 0xFF)) | div255((uint32_t)col[1] * (t >> 8 & 0xFF)) << 8 |
+                      div255((uint32_t)col[2] * (t >> 16 & 0xFF)) << 16 |
+                      (x->tcc ? div255((uint32_t)col[3] * (t >> 24)) : (uint32_t)col[3]) << 24;
+            } else {
+                out = (t & 0xFFFFFFu) | (x->tcc ? t >> 24 : (uint32_t)col[3]) << 24;
+            }
+            fp[0] = (uint8_t)out;
+            fp[1] = (uint8_t)(out >> 8);
+            fp[2] = (uint8_t)(out >> 16);
+            fp[3] = (uint8_t)(out >> 24);
+        }
+        if (ix1 >= ix0) x->npix += (uint64_t)(ix1 - ix0 + 1);
+    }
+}
+
 static void draw_sprite(ctx *x, const vtx *a, const vtx *b)
 {
     float x0 = a->x, x1 = b->x, y0 = a->y, y1 = b->y, u0 = a->u, u1 = b->u, v0 = a->v, v1 = b->v;
@@ -876,6 +913,10 @@ static void draw_sprite(ctx *x, const vtx *a, const vtx *b)
         int col[4], sp[3];
         for (int i = 0; i < 4; i++) col[i] = clamp255((int)(b->c[i] + 0.5f));
         for (int i = 0; i < 3; i++) sp[i] = clamp255((int)(b->s[i] + 0.5f));
+        if (plain_copy(x)) {
+            sprite_copy(x, col, ix0, ix1, iy0, iy1, x0, y0, u0, v0, du, dv);
+            return;
+        }
         for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
             float v = v0 + ((float)py + 0.5f - y0) * dv;
             for (int px = ix0; px <= ix1; px++)

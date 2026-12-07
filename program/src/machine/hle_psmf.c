@@ -214,16 +214,23 @@ static void psmf_video_data(psp *p)
     uint32_t fw = psp_r32(p, vd), buf = psp_r32(p, vd + 4);
     if (fw == 0) fw = 512;
     int bpp = m->pixel == 3 ? 4 : 2;
-    if ((int)fw < w) w = (int)fw;
+    bool whole = (int)fw >= w;   /* every column fits in the buffer's rows */
+    if (!whole) w = (int)fw;
     uint8_t *dst = psp_ptr(p, buf, fw * (uint32_t)bpp * (uint32_t)h);
     if (!dst) { hle_ret(p, PSMF_NO_DATA); return; }
+    if (bpp == 4 && whole) {   /* 8888, R in the low byte: the decoder's own layout, written in place */
+        h264_to_rgba(m->dec, dst, (int)fw * 4);
+        psp_w32(p, vd + 8, (uint32_t)(m->pts0 + (int64_t)(m->shown - 1) * FRAME_TICKS));
+        hle_ret(p, 0);
+        return;
+    }
     uint8_t *rgba = malloc((size_t)w * h * 4 + 4 * 1024);
     if (!rgba) { hle_ret(p, PSMF_NO_DATA); return; }
     h264_to_rgba(m->dec, rgba, w * 4);
     for (int y = 0; y < h; y++) {
         const uint8_t *s = rgba + (size_t)y * w * 4;
         uint8_t *o = dst + (size_t)y * fw * bpp;
-        if (bpp == 4) {   /* 8888: R in the low byte */
+        if (bpp == 4) {   /* 8888, cut to a narrower buffer */
             memcpy(o, s, (size_t)w * 4);
             continue;
         }

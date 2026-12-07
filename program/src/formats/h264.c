@@ -108,20 +108,29 @@ static uint8_t clip1(int v) { return (uint8_t)(v < 0 ? 0 : v > 255 ? 255 : v); }
 
 /* ---- bits -------------------------------------------------------------------------------------- */
 
-static unsigned get1(h264_dec *d)
-{
-    unsigned v = 0;
-    if (d->pos < d->nbits) v = (d->bits[d->pos >> 3] >> (7 - (d->pos & 7))) & 1;
-    d->pos++;
-    return v;
-}
+/* The RBSP is followed by RBSP_PAD zero bytes, so up to 25 bits are read with one 32-bit load; bits
+   past the end read as 0, as the spec's more_rbsp_data reads them. */
+#define RBSP_PAD 16
 
 static unsigned getn(h264_dec *d, int n)
 {
-    unsigned v = 0;
-    while (n-- > 0) v = (v << 1) | get1(d);
-    return v;
+    if (n <= 0) return 0;
+    if (n > 25) {
+        unsigned hi = getn(d, n - 16);
+        return hi << 16 | getn(d, 16);
+    }
+    size_t byte = d->pos >> 3;
+    uint32_t w = 0;
+    if (byte < d->nbits / 8 + RBSP_PAD - 4) {
+        const uint8_t *b = d->bits + byte;
+        w = (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3];
+        w <<= d->pos & 7;
+    }
+    d->pos += (size_t)n;
+    return w >> (32 - n);
 }
+
+static unsigned get1(h264_dec *d) { return getn(d, 1); }
 
 static unsigned ue(h264_dec *d)
 {
@@ -302,9 +311,11 @@ static int bin(h264_dec *d, int ci)
         v = c->mps;
         if (c->st < 62) c->st++;
     }
-    while (d->range < 256) {
-        d->range <<= 1;
-        d->offset = (d->offset << 1) | get1(d);
+    if (d->range < 256) {   /* renormalise: as many bits as the range is short of 9 */
+        int k = 0;
+        while ((d->range << k) < 256) k++;
+        d->range <<= k;
+        d->offset = (d->offset << k) | getn(d, k);
     }
     return v;
 }
@@ -320,7 +331,7 @@ static int terminate(h264_dec *d)
 {
     d->range -= 2;
     if (d->offset >= d->range) return 1;   /* no renormalisation: the stream continues byte-aligned */
-    while (d->range < 256) {
+    if (d->range < 256) {   /* range was at least 256, so one bit */
         d->range <<= 1;
         d->offset = (d->offset << 1) | get1(d);
     }
@@ -609,64 +620,95 @@ static int tap6(int a, int b, int c, int d, int e, int f)
     return a - 5 * b + 20 * c + 20 * d - 5 * e + f;
 }
 
-/* 8.4.2.2.1: luma sample interpolation for a w x h block at (x, y) moved by (mvx, mvy) quarter
-   samples; reference samples outside the picture repeat its edge. */
+/* 8.4.2.2.1: luma sample interpolation for a w x h block (up to 16 x 16) at (x, y) moved by
+   (mvx, mvy) quarter samples; reference samples outside the picture repeat its edge. Each position
+   is one sample or the rounded average of two (Table 8-12): full samples G, H (right) and M (below),
+   half samples b and s (horizontal taps, s one row below b), h and m (vertical taps, m one column
+   right of h) and j (both). Only the planes the position uses are computed. */
+enum { MC_G, MC_H, MC_M, MC_B, MC_S, MC_HH, MC_MM, MC_J, MC_NONE };
+static const uint8_t mc_ops[16][2] = {
+    {MC_G, MC_NONE}, {MC_G, MC_B},  {MC_B, MC_NONE},  {MC_H, MC_B},
+    {MC_G, MC_HH},   {MC_B, MC_HH}, {MC_B, MC_J},     {MC_B, MC_MM},
+    {MC_HH, MC_NONE}, {MC_HH, MC_J}, {MC_J, MC_NONE}, {MC_J, MC_MM},
+    {MC_M, MC_HH},   {MC_HH, MC_S}, {MC_J, MC_S},     {MC_MM, MC_S},
+};
+
 static void mc_luma(h264_dec *d, const uint8_t *ref, uint8_t *dst, int x, int y, int w, int h,
                     int mvx, int mvy)
 {
     int pw = d->mbw * 16, ph = d->mbh * 16;
     int xi = x + (mvx >> 2), yi = y + (mvy >> 2), xf = mvx & 3, yf = mvy & 3;
     uint8_t win[21 * 21];
-    int ws = w + 5;
-    for (int r = 0; r < h + 5; r++) {
-        const uint8_t *row = ref + clip3(0, ph - 1, yi - 2 + r) * pw;
-        for (int c = 0; c < w + 5; c++) win[r * ws + c] = row[clip3(0, pw - 1, xi - 2 + c)];
+    const uint8_t *src;
+    int ss;
+    if (xi >= 2 && yi >= 2 && xi + w + 3 <= pw && yi + h + 3 <= ph) {   /* read in place */
+        src = ref + (yi - 2) * pw + (xi - 2);
+        ss = pw;
+    } else {
+        ss = w + 5;
+        for (int r = 0; r < h + 5; r++) {
+            const uint8_t *row = ref + clip3(0, ph - 1, yi - 2 + r) * pw;
+            for (int c = 0; c < w + 5; c++) win[r * ss + c] = row[clip3(0, pw - 1, xi - 2 + c)];
+        }
+        src = win;
     }
-#define WN(c, r) win[(r) * ws + (c)]
-    if (!xf && !yf) {
+    const uint8_t *o1 = NULL, *o2 = NULL, *pl[8];
+    int st[8];
+    int op1 = mc_ops[yf * 4 + xf][0], op2 = mc_ops[yf * 4 + xf][1];
+    int used = 1 << op1 | (op2 != MC_NONE ? 1 << op2 : 0);
+    uint8_t bc[17 * 16], hc[16 * 17], jc[16 * 16];
+    int b1[21][16];
+    pl[MC_G] = src + 2 * ss + 2; st[MC_G] = ss;
+    pl[MC_H] = src + 2 * ss + 3; st[MC_H] = ss;
+    pl[MC_M] = src + 3 * ss + 2; st[MC_M] = ss;
+    pl[MC_B] = bc; st[MC_B] = 16;
+    pl[MC_S] = bc + 16; st[MC_S] = 16;
+    pl[MC_HH] = hc; st[MC_HH] = 17;
+    pl[MC_MM] = hc + 1; st[MC_MM] = 17;
+    pl[MC_J] = jc; st[MC_J] = 16;
+    if (used & (1 << MC_J)) {   /* horizontal tap sums on all h + 5 rows, then vertical taps on them */
+        for (int r = 0; r < h + 5; r++) {
+            const uint8_t *p = src + r * ss;
+            for (int i = 0; i < w; i++)
+                b1[r][i] = p[i] - 5 * p[i + 1] + 20 * p[i + 2] + 20 * p[i + 3] - 5 * p[i + 4] + p[i + 5];
+        }
         for (int j = 0; j < h; j++)
-            for (int i = 0; i < w; i++) dst[j * pw + i] = WN(i + 2, j + 2);
-        return;
+            for (int i = 0; i < w; i++)
+                jc[j * 16 + i] = clip1((tap6(b1[j][i], b1[j + 1][i], b1[j + 2][i], b1[j + 3][i], b1[j + 4][i],
+                                             b1[j + 5][i]) + 512) >> 10);
     }
-    int b1[21][16], h1[16][17];
-    for (int r = 0; r < h + 5; r++)
-        for (int i = 0; i < w; i++)
-            b1[r][i] = tap6(WN(i, r), WN(i + 1, r), WN(i + 2, r), WN(i + 3, r), WN(i + 4, r), WN(i + 5, r));
-    for (int j = 0; j < h; j++)
-        for (int c = 0; c < w + 1; c++)
-            h1[j][c] = tap6(WN(c + 2, j), WN(c + 2, j + 1), WN(c + 2, j + 2), WN(c + 2, j + 3),
-                            WN(c + 2, j + 4), WN(c + 2, j + 5));
-    for (int j = 0; j < h; j++) {
-        for (int i = 0; i < w; i++) {
-            int G = WN(i + 2, j + 2), H = WN(i + 3, j + 2), M = WN(i + 2, j + 3);
-            int b = clip1((b1[j + 2][i] + 16) >> 5), s = clip1((b1[j + 3][i] + 16) >> 5);
-            int hh = clip1((h1[j][i] + 16) >> 5), m = clip1((h1[j][i + 1] + 16) >> 5);
-            int jj = 0;
-            if ((xf == 2 && yf) || (yf == 2 && xf))
-                jj = clip1((tap6(b1[j][i], b1[j + 1][i], b1[j + 2][i], b1[j + 3][i], b1[j + 4][i],
-                                 b1[j + 5][i]) + 512) >> 10);
-            int v;
-            switch (yf * 4 + xf) {
-            case 1:  v = (G + b + 1) >> 1; break;    /* a */
-            case 2:  v = b; break;
-            case 3:  v = (H + b + 1) >> 1; break;    /* c */
-            case 4:  v = (G + hh + 1) >> 1; break;   /* d */
-            case 5:  v = (b + hh + 1) >> 1; break;   /* e */
-            case 6:  v = (b + jj + 1) >> 1; break;   /* f */
-            case 7:  v = (b + m + 1) >> 1; break;    /* g */
-            case 8:  v = hh; break;
-            case 9:  v = (hh + jj + 1) >> 1; break;  /* i */
-            case 10: v = jj; break;
-            case 11: v = (jj + m + 1) >> 1; break;   /* k */
-            case 12: v = (M + hh + 1) >> 1; break;   /* n */
-            case 13: v = (hh + s + 1) >> 1; break;   /* p */
-            case 14: v = (jj + s + 1) >> 1; break;   /* q */
-            default: v = (m + s + 1) >> 1; break;    /* r */
+    if (used & (1 << MC_B | 1 << MC_S)) {   /* b at rows 0..h-1, s at 1..h of bc (picture rows +2) */
+        int r0 = used & (1 << MC_B) ? 0 : 1, r1 = used & (1 << MC_S) ? h : h - 1;
+        for (int r = r0; r <= r1; r++) {
+            if (used & (1 << MC_J)) {
+                for (int i = 0; i < w; i++) bc[r * 16 + i] = clip1((b1[r + 2][i] + 16) >> 5);
+                continue;
             }
-            dst[j * pw + i] = (uint8_t)v;
+            const uint8_t *p = src + (r + 2) * ss;
+            for (int i = 0; i < w; i++)
+                bc[r * 16 + i] = clip1((p[i] - 5 * p[i + 1] + 20 * p[i + 2] + 20 * p[i + 3] - 5 * p[i + 4] + p[i + 5] + 16) >> 5);
         }
     }
-#undef WN
+    if (used & (1 << MC_HH | 1 << MC_MM)) {   /* h at columns 0..w-1, m at 1..w of hc (picture columns +2) */
+        int c0 = used & (1 << MC_HH) ? 0 : 1, c1 = used & (1 << MC_MM) ? w : w - 1;
+        for (int j = 0; j < h; j++) {
+            const uint8_t *p = src + j * ss + 2;
+            for (int c = c0; c <= c1; c++)
+                hc[j * 17 + c] = clip1((p[c] - 5 * p[ss + c] + 20 * p[2 * ss + c] + 20 * p[3 * ss + c] - 5 * p[4 * ss + c] +
+                                        p[5 * ss + c] + 16) >> 5);
+        }
+    }
+    o1 = pl[op1];
+    if (op2 == MC_NONE) {
+        for (int j = 0; j < h; j++) memcpy(dst + j * pw, o1 + j * st[op1], (size_t)w);
+        return;
+    }
+    o2 = pl[op2];
+    for (int j = 0; j < h; j++) {
+        const uint8_t *a = o1 + j * st[op1], *c = o2 + j * st[op2];
+        uint8_t *o = dst + j * pw;
+        for (int i = 0; i < w; i++) o[i] = (uint8_t)((a[i] + c[i] + 1) >> 1);
+    }
 }
 
 /* 8.4.2.2.2: chroma sample interpolation, eighth samples */
@@ -675,13 +717,21 @@ static void mc_chroma(h264_dec *d, const uint8_t *ref, uint8_t *dst, int x, int 
 {
     int pw = d->mbw * 8, ph = d->mbh * 8;
     int xi = x + (mvx >> 3), yi = y + (mvy >> 3), xf = mvx & 7, yf = mvy & 7;
+    int wa = (8 - xf) * (8 - yf), wb = xf * (8 - yf), wc = (8 - xf) * yf, wd = xf * yf;
+    if (xi >= 0 && yi >= 0 && xi + w + 1 <= pw && yi + h + 1 <= ph) {   /* inside: no edge to repeat */
+        for (int j = 0; j < h; j++) {
+            const uint8_t *r0 = ref + (yi + j) * pw + xi, *r1 = r0 + pw;
+            for (int i = 0; i < w; i++)
+                dst[j * pw + i] = (uint8_t)((wa * r0[i] + wb * r0[i + 1] + wc * r1[i] + wd * r1[i + 1] + 32) >> 6);
+        }
+        return;
+    }
     for (int j = 0; j < h; j++) {
         int y0 = clip3(0, ph - 1, yi + j), y1 = clip3(0, ph - 1, yi + j + 1);
         for (int i = 0; i < w; i++) {
             int x0 = clip3(0, pw - 1, xi + i), x1 = clip3(0, pw - 1, xi + i + 1);
             int A = ref[y0 * pw + x0], B = ref[y0 * pw + x1], C = ref[y1 * pw + x0], D = ref[y1 * pw + x1];
-            dst[j * pw + i] = (uint8_t)(((8 - xf) * (8 - yf) * A + xf * (8 - yf) * B +
-                                         (8 - xf) * yf * C + xf * yf * D + 32) >> 6);
+            dst[j * pw + i] = (uint8_t)((wa * A + wb * B + wc * C + wd * D + 32) >> 6);
         }
     }
 }
@@ -702,6 +752,23 @@ static void inter_pred(h264_dec *d)
     int r = d->ref >= 0 ? d->ref : d->cur;
     int pw = d->mbw * 16, cw = d->mbw * 8;
     int x0 = d->mbx * 16, y0 = d->mby * 16;
+    int g0 = blk_index(d, 0, 0), whole = 1;
+    for (int k = 1; k < 16 && whole; k++) {
+        int gk = blk_index(d, (k & 3) * 4, (k >> 2) * 4);
+        whole = d->mv[gk * 2] == d->mv[g0 * 2] && d->mv[gk * 2 + 1] == d->mv[g0 * 2 + 1] && d->refi[gk] == d->refi[g0];
+    }
+    if (whole) {   /* the same motion everywhere (P_Skip, 16x16): one block, the same samples */
+        int mx = d->mv[g0 * 2], my = d->mv[g0 * 2 + 1], ri = d->refi[g0] & 31;
+        uint8_t *dy = d->pic[d->cur][0] + y0 * pw + x0;
+        mc_luma(d, d->pic[r][0], dy, x0, y0, 16, 16, mx, my);
+        if (d->wp) weight(dy, pw, 16, 16, d->wd[0], d->wt[ri][0], d->wo[ri][0]);
+        for (int c = 1; c < 3; c++) {
+            uint8_t *dc = d->pic[d->cur][c] + (y0 / 2) * cw + x0 / 2;
+            mc_chroma(d, d->pic[r][c], dc, x0 / 2, y0 / 2, 8, 8, mx, my);
+            if (d->wp) weight(dc, cw, 8, 8, d->wd[c], d->wt[ri][c], d->wo[ri][c]);
+        }
+        return;
+    }
     for (int q = 0; q < 4; q++) {
         int qx = (q & 1) * 8, qy = (q >> 1) * 8;
         int g = blk_index(d, qx, qy), same = 1;
@@ -746,26 +813,30 @@ static void idct4_add(uint8_t *dst, int stride, int32_t *c)
     }
 }
 
-static int level_scale(int qp, int pos)
-{
-    int i = pos & 3, j = pos >> 2;
-    int cls = (!(i & 1) && !(j & 1)) ? 0 : ((i & 1) && (j & 1)) ? 1 : 2;
-    return level_v[qp % 6][cls];
-}
+/* LevelScale(qP % 6, i, j) by raster position (level_v spread over the 4x4 block) */
+static const uint8_t level_pos[6][16] = {
+    {10,13,10,13,13,16,13,16,10,13,10,13,13,16,13,16},
+    {11,14,11,14,14,18,14,18,11,14,11,14,14,18,14,18},
+    {13,16,13,16,16,20,16,20,13,16,13,16,16,20,16,20},
+    {14,18,14,18,18,23,18,23,14,18,14,18,18,23,18,23},
+    {16,20,16,20,20,25,20,25,16,20,16,20,20,25,20,25},
+    {18,23,18,23,23,29,23,29,18,23,18,23,23,29,23,29},
+};
 
 /* one 4x4 block: levels in scan order (first = 0 for a full block, 1 for AC only), DC already
    scaled when first is 1 */
 static void block_add(uint8_t *dst, int stride, const int16_t *lev, int first, int dc, int qp)
 {
     int32_t c[16];
-    int any = dc != 0;
+    int any = dc != 0, sh = qp / 6;
+    const uint8_t *ls = level_pos[qp % 6];
     memset(c, 0, sizeof c);
     c[0] = dc;
     for (int k = first; k < 16; k++) {
         int l = lev[k - first];
         if (!l) continue;
         int pos = zigzag[k];
-        c[pos] = (l * level_scale(qp, pos)) << (qp / 6);
+        c[pos] = (l * ls[pos]) << sh;
         any = 1;
     }
     if (any) idct4_add(dst, stride, c);
@@ -1395,11 +1466,11 @@ static int decode_slice(h264_dec *d, int nal_type, int ref_idc, int *done)
 static int nal_unit(h264_dec *d, const uint8_t *p, size_t n, int *done)
 {
     if (n < 1) return 0;
-    if (d->rbsp_cap < n) {
-        uint8_t *b = realloc(d->rbsp, n);
+    if (d->rbsp_cap < n + RBSP_PAD) {
+        uint8_t *b = realloc(d->rbsp, n + RBSP_PAD);
         if (!b) return -1;
         d->rbsp = b;
-        d->rbsp_cap = n;
+        d->rbsp_cap = n + RBSP_PAD;
     }
     size_t o = 0;
     int zeros = 0;
@@ -1408,6 +1479,7 @@ static int nal_unit(h264_dec *d, const uint8_t *p, size_t n, int *done)
         d->rbsp[o++] = p[i];
         zeros = p[i] == 0 ? zeros + 1 : 0;
     }
+    memset(d->rbsp + o, 0, RBSP_PAD);
     d->bits = d->rbsp;
     d->nbits = o * 8;
     d->pos = 0;

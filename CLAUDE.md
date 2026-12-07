@@ -24,6 +24,8 @@ rw --cli verify <file>          a dump: every file against its manifest; an ELF:
 rw --cli identify <x.chd>       also shows the CHD's type, codecs and hunk size
 rw --cli extract <dump> [dir]   to <data>/<version>/disc, stamp disc.ini last
 rw --cli manifest <dump>        file sizes, SHA-1 and first sectors as C, for src/games/versions_files.inc
+rw --cli movie <dump> [name]    decodes the disc's movies as fast as it can: ms per frame and a checksum of
+                                the pictures (a decoder change must leave every checksum as it was)
 rw --cli boot <ver|elf> [n] [--vblanks v] [--shots s] [--shot-from f] [--input a-b:MASK,...]
                                 [--trace-hle] [--trace-from v] [--draw-from v] [--watch addr] [--wav f] [--scale 2] [--skip-movies]
                                 runs the game headless (a title ID: ULUS10560, ULES01521, NPJH50414; or an ELF path) for n

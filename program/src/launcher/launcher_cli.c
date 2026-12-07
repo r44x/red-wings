@@ -7,6 +7,9 @@
 #include "core/fs.h"
 #include "core/log.h"
 #include "core/paths.h"
+#include "core/thread.h"
+#include "formats/h264.h"
+#include "formats/psmf.h"
 #include "formats/psp_disc.h"
 #include "formats/psp_elf.h"
 #include "games/library.h"
@@ -285,6 +288,71 @@ static int cmd_manifest(const char *arg)
     printf("};\n");
     psp_disc_close(&d);
     return ok ? 0 : 1;
+}
+
+/* rw --cli movie <dump> [name]: decodes the disc's movies (or the one whose path contains name) as fast
+   as it can and prints the time per frame and a checksum of every picture, so a change to the decoder
+   can be timed and shown to leave the pictures as they were. */
+typedef struct { char paths[32][128]; int n; } movie_list;
+
+static void movie_line(const char *path, uint32_t size, uint32_t lba, const char *sha1_hex, void *user)
+{
+    movie_list *l = user;
+    size_t n = strlen(path);
+    (void)size; (void)lba; (void)sha1_hex;
+    if (n > 4 && fs_has_ext(path, ".pmf") && l->n < 32) snprintf(l->paths[l->n++], sizeof l->paths[0], "%s", path);
+}
+
+static int cmd_movie(const char *arg, const char *name)
+{
+    static movie_list l;
+    psp_disc d;
+    double all_dec = 0, all_rgb = 0;
+    long all_frames = 0;
+    if (!open_dump(arg, &d)) return 1;
+    l.n = 0;
+    psp_disc_manifest(&d, movie_line, &l);
+    for (int i = 0; i < l.n; i++) {
+        size_t n = 0;
+        uint8_t *f;
+        psmf_video v;
+        h264_dec *dec;
+        uint8_t *rgba = NULL;
+        uint64_t hash = 1469598103934665603ull, t_dec = 0, t_rgb = 0;
+        int frames = 0, w = 0, h = 0;
+        if (name && !strstr(l.paths[i], name)) continue;
+        f = iso_read_file(&d.fs, l.paths[i], 256u << 20, &n);
+        if (!f || psmf_demux(f, n, &v) != 0) { printf("%-40s can't read it as PSMF\n", l.paths[i]); free(f); continue; }
+        free(f);
+        dec = h264_create();
+        for (int a = 0; a < v.n_au; a++) {
+            uint64_t t0 = rw_now_ns(), t1;
+            int r = h264_decode(dec, v.es + v.au[a], v.au[a + 1] - v.au[a]);
+            t1 = rw_now_ns();
+            t_dec += t1 - t0;
+            if (r < 0) { printf("%-40s access unit %d doesn't decode\n", l.paths[i], a); break; }
+            if (r == 0 || !h264_picture_size(dec, &w, &h)) continue;
+            if (!rgba) rgba = malloc((size_t)w * h * 4);
+            if (!rgba) break;
+            t0 = rw_now_ns();
+            h264_to_rgba(dec, rgba, w * 4);
+            t_rgb += rw_now_ns() - t0;
+            for (size_t k = 0; k < (size_t)w * h * 4; k++) hash = (hash ^ rgba[k]) * 1099511628211ull;
+            frames += r;
+        }
+        printf("%-40s %dx%d %5d frames  decode %6.2f ms/frame  rgba %5.2f ms/frame  %016llx\n", l.paths[i], w, h,
+               frames, frames ? t_dec / 1e6 / frames : 0.0, frames ? t_rgb / 1e6 / frames : 0.0, (unsigned long long)hash);
+        all_dec += t_dec / 1e6;
+        all_rgb += t_rgb / 1e6;
+        all_frames += frames;
+        free(rgba);
+        h264_destroy(dec);
+        psmf_free(&v);
+    }
+    if (all_frames)
+        printf("all: %ld frames, decode %.2f ms/frame, rgba %.2f ms/frame\n", all_frames, all_dec / all_frames, all_rgb / all_frames);
+    psp_disc_close(&d);
+    return 0;
 }
 
 /* What boot runs: a title ID ("ULES01521") found in the games folder, or a decrypted EBOOT.BIN
@@ -1014,6 +1082,7 @@ int launcher_cli(int argc, char **argv)
     if (strcmp(cmd, "verify") == 0 && argc > 1) return cmd_verify(argv[1]);
     if (strcmp(cmd, "extract") == 0 && argc > 1) return cmd_extract(argv[1], argc > 2 ? argv[2] : NULL);
     if (strcmp(cmd, "manifest") == 0 && argc > 1) return cmd_manifest(argv[1]);
+    if (strcmp(cmd, "movie") == 0 && argc > 1) return cmd_movie(argv[1], argc > 2 ? argv[2] : NULL);
     if (strcmp(cmd, "boot") == 0 && argc > 1) return cmd_boot(argc, argv);
     if (strcmp(cmd, "disasm") == 0 && argc > 2) return cmd_disasm(argc, argv);
     if (strcmp(cmd, "recompile") == 0 && argc > 1) return cmd_recompile(argc, argv);
