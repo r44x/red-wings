@@ -429,12 +429,13 @@ void k_notify_callback(psp *p, uint32_t uid, int arg)
     if (i < 0) return;
     p->obj[i].notify_count++;
     p->obj[i].notify_arg = arg;
+    p->cb_notified = true;
 }
 
 bool k_run_callbacks(psp *p)
 {
     bool ran = false;
-    if (p->cur < 0 || p->in_call) return false;
+    if (p->cur < 0 || p->in_call || !p->cb_notified) return false;
     for (int i = 1; i < K_MAX_OBJS; i++) {
         k_obj *o = &p->obj[i];
         if (o->type != KO_CALLBACK || !o->notify_count || o->cb_thread != p->cur) continue;

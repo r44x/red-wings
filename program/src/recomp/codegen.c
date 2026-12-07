@@ -12,8 +12,10 @@
    do; steps are added a block at a time and taken back for the instructions not done when an
    instruction stops. A branch evaluates its condition, runs its delay slot (skipped by a likely
    branch not taken), then jumps: local targets are gotos, calls are nested C calls through the
-   native table (the caller goes on natively only if the callee came back to the return point),
-   everything else goes back to alg_run with pc and npc set. VFPU operations call its semantics
+   native table (the caller goes on natively only if the callee came back to the return point;
+   jal and bal call the target's function by name), a jump through a register other than ra (jump
+   tables, tail calls) goes on in this function or, nested, in the target's, and everything else
+   goes back to alg_run with pc and npc set. VFPU operations call its semantics
    (cpu/vfpu.c, through rt->vfpu) in place, as the interpreter does; one that stops (an unknown
    encoding, a fault) leaves the state a stopped instruction leaves. Instructions with no C form
    here are handed to the interpreter one at a time (rt->step), counted in single_steps. */
@@ -592,13 +594,16 @@ static void branch_cond(FILE *f, uint32_t inst)
     }
 }
 
-/* A nested call to tg_ that should come back to ret. */
-static void call(em *e, uint32_t ret)
+/* A nested call to tg_ that should come back to ret. A constant target (jal, bal) is a function
+   entry, so its function is called by name; a register's (jalr) is looked up. */
+static void call(em *e, uint32_t ret, bool known, uint32_t target)
 {
-    fprintf(e->f, "  c->pc = tg_; c->npc = tg_ + 4;\n"
-                  "  { alg_native_fn fn_ = rw_find(c, tg_); if (!fn_ || c->native_depth >= %d) return;"
-                  " c->native_depth++; fn_(c); c->native_depth--; }\n"
-                  "  if (c->stop || c->pc != 0x%08Xu || c->npc != 0x%08Xu) return;\n  ", CALL_DEPTH, ret, ret + 4);
+    fputs("  c->pc = tg_; c->npc = tg_ + 4;\n", e->f);
+    if (known) fprintf(e->f, "  { void f_%08X(alg_cpu *c_); if (c->native_depth >= %d) return;"
+                             " c->native_depth++; f_%08X(c); c->native_depth--; }\n", target, CALL_DEPTH, target);
+    else fprintf(e->f, "  { alg_native_fn fn_ = rw_find(c, tg_); if (!fn_ || c->native_depth >= %d) return;"
+                       " c->native_depth++; fn_(c); c->native_depth--; }\n", CALL_DEPTH);
+    fprintf(e->f, "  if (c->stop || c->pc != 0x%08Xu || c->npc != 0x%08Xu) return;\n  ", ret, ret + 4);
     transfer(e, ret);
     fputc('\n', e->f);
 }
@@ -669,10 +674,15 @@ static void emit_block(em *e, uint32_t b)
             if (decode(dw, a + 4).kind == K_UNKNOWN || decode(dw, a + 4).kind == K_SYSCALL) return;
             if (d.link) {
                 if (d.kind == K_BRANCH) fputs("  if (tk_) {\n", f);
-                call(e, ret);
+                call(e, ret, d.kind != K_JUMPREG && in_text(g, d.target) && g->entry[widx(g, d.target)], d.target);
                 if (d.kind == K_BRANCH) { fputs("  }\n  ", f); transfer(e, ret); fputc('\n', f); }
-            } else if (d.kind == K_JUMPREG) {
+            } else if (d.kind == K_JUMPREG && RS(inst) == 31) {   /* a return: to the native caller, if any */
                 fputs("  c->pc = tg_; c->npc = tg_ + 4; return;\n", f);
+            } else if (d.kind == K_JUMPREG) {
+                /* a jump through a register (jump tables, tail calls): on in this function when the
+                   target is one of its blocks, else in the target's, nested; returning to alg_run
+                   would unwind every native caller, each to be entered again from there */
+                fputs("  c->pc = tg_; c->npc = tg_ + 4; jr_ = 1; goto dispatch_;\n", f);
             } else if (d.kind == K_JUMP) {
                 fputs("  ", f); transfer(e, d.target); fputc('\n', f);
             } else {
@@ -710,14 +720,17 @@ static void emit_function(em *e, uint32_t entry, u32s *table_pc, u32s *table_fn,
     explore(g, entry, true, NULL, NULL, MAX_FN_INSNS);
     qsort(g->blocks.v, g->blocks.n, sizeof *g->blocks.v, cmp_u32);
     e->entry = entry;
-    fprintf(f, "\nvoid f_%08X(alg_cpu *c_)\n{\n  (void)c_;\n  uint32_t tk_ = 0, tg_ = 0, ea_ = 0, v_ = 0, ex_ = 0, nx_ = 0; uint64_t ns_ = 0; uint8_t *pg_ = 0;\n"
-               "  switch (c->pc) {\n", entry);
+    /* entered at any block: the entry itself first (calls), then a switch (TinyCC: a binary search) */
+    fprintf(f, "\nvoid f_%08X(alg_cpu *c_)\n{\n  (void)c_;\n  uint32_t tk_ = 0, tg_ = 0, ea_ = 0, v_ = 0, ex_ = 0, nx_ = 0, jr_ = 0; uint64_t ns_ = 0; uint8_t *pg_ = 0;\n"
+               "dispatch_:\n  if (c->pc == 0x%08Xu) goto L_%08X;\n  switch (c->pc) {\n", entry, entry, entry);
     for (size_t k = 0; k < g->blocks.n; k++) {
         fprintf(f, "  case 0x%08Xu: goto L_%08X;\n", g->blocks.v[k], g->blocks.v[k]);
         push(table_pc, g->blocks.v[k]);
         push(table_fn, fn_index);
     }
-    fputs("  default: return;\n  }\n", f);
+    fprintf(f, "  default: break;\n  }\n  if (!jr_) return;\n"
+               "  { alg_native_fn fn_ = rw_find(c, c->pc); if (!fn_ || c->native_depth >= %d) return;"
+               " c->native_depth++; fn_(c); c->native_depth--; return; }\n", CALL_DEPTH);
     for (size_t k = 0; k < g->blocks.n; k++) emit_block(e, g->blocks.v[k]);
     fputs("fault_:\n  c->steps -= ns_; c->pc = ex_; c->npc = nx_; c->stop_pc = ex_; return;\n}\n", f);
 }

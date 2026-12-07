@@ -152,6 +152,7 @@ struct psp {
     k_thread th[K_MAX_THREADS];
     int cur;                           /* running thread, -1 when idle */
     k_obj obj[K_MAX_OBJS];
+    bool cb_notified;                  /* a callback may have notifications: else nothing scans for them */
     int in_call;                       /* >0 inside an interrupt handler or callback */
     struct { uint32_t handler, arg; bool enabled; } vblank_intr[K_MAX_SUBINTR];
     int switch_count;

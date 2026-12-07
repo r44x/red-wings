@@ -69,7 +69,7 @@ typedef struct {
 
 static vlc wl_vlc[4], ct_vlc[4], sf_vlc[8], spec_vlc[112], gain_vlc[11], tone_vlc[7];
 static uint16_t *vlc_pool;
-static float imdct_cos[128][128], pqf_cos[16][16];
+static float imdct_cos[128][128], pqf_cos[16][16];   /* imdct_cos[k][m]: by input line, then output */
 static float sine128[128], sine64[64], sine_tab[2048], hann[256], amp_sf[64];
 static float gain_lev[16], gain_inc[31];
 
@@ -146,7 +146,7 @@ static bool init_tables(void)
      * the MDCT part passes through both, the tones only through the PQF, so only this pairing of
      * signs puts the tones in phase with the rest (checked against FFmpeg's output). */
     for (int m = 0; m < 128; m++)
-        for (int k = 0; k < 128; k++) imdct_cos[m][k] = (float)cos(PI / 128 * (m + 64 + 64.5) * (k + 0.5));
+        for (int k = 0; k < 128; k++) imdct_cos[k][m] = (float)cos(PI / 128 * (m + 64 + 64.5) * (k + 0.5));
     for (int m = 0; m < 16; m++)
         for (int k = 0; k < 16; k++) pqf_cos[m][k] = (float)(-cos(PI / 16 * (m + 8 + 8.5) * (k + 0.5)) * 32.0 / 32768.0);
     for (int i = 0; i < 128; i++) sine128[i] = (float)sin((i + 0.5) * PI / 256);
@@ -985,14 +985,17 @@ static void residual(a3p_dec *d)
  * them). The steep window is a 128-point sine between 32 zeros and 32 ones. */
 static void imdct(float *in, float *out, int wind, int sb)
 {
-    float half[128];
+    float half[128] = {0};
     if (sb & 1)
         for (int i = 0; i < 64; i++) { float x = in[i]; in[i] = in[127 - i]; in[127 - i] = x; }
-    for (int m = 0; m < 128; m++) {
-        const float *c = imdct_cos[m];
-        float s = 0;
-        for (int k = 0; k < 128; k++) s += in[k] * c[k];
-        half[m] = s;
+    /* line by line into all 128 sums: each sum still adds its terms in the order k = 0..127, so the
+       result is the same to the bit, but the inner loop runs over the outputs, which the compiler
+       vectorises; the lines that are zero (many, in the upper subbands) add nothing and are skipped */
+    for (int k = 0; k < 128; k++) {
+        const float *c = imdct_cos[k];
+        float x = in[k];
+        if (x == 0) continue;
+        for (int m = 0; m < 128; m++) half[m] += x * c[m];
     }
     for (int m = 0; m < 128; m++) out[64 + m] = half[m];
     for (int k = 0; k < 64; k++) {

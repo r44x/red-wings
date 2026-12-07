@@ -12,7 +12,7 @@
 
 /* Bump whenever the analysis or the generated C changes: libraries carry it in their build id
    and are rebuilt. */
-#define RW_CODEGEN_VERSION 5
+#define RW_CODEGEN_VERSION 6
 
 typedef struct {
     const char *build_id;       /* recorded in the module, checked when it's loaded */

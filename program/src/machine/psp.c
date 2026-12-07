@@ -172,13 +172,20 @@ bool psp_dispatch(psp *p, uint32_t code)
 }
 
 /* Runs after every system call: one pass over the objects finds the threads with notified callbacks
-   (usually none), rather than a pass per waiting thread (a quarter of the main thread's time). */
+   (usually none), rather than a pass per waiting thread (a quarter of the main thread's time). No pass
+   at all until a callback is notified (k_notify_callback): the pass over 1,024 objects after each of
+   the game's system calls was a tenth of the game thread. */
 static void run_waiting_callbacks(psp *p)
 {
     uint64_t pending = 0;
+    bool any = false;
+    if (!p->cb_notified) return;
     for (int i = 1; i < K_MAX_OBJS; i++)
-        if (p->obj[i].type == KO_CALLBACK && p->obj[i].notify_count && p->obj[i].cb_thread >= 0 && p->obj[i].cb_thread < K_MAX_THREADS)
-            pending |= 1ull << p->obj[i].cb_thread;
+        if (p->obj[i].type == KO_CALLBACK && p->obj[i].notify_count) {
+            any = true;
+            if (p->obj[i].cb_thread >= 0 && p->obj[i].cb_thread < K_MAX_THREADS) pending |= 1ull << p->obj[i].cb_thread;
+        }
+    if (!any) p->cb_notified = false;
     for (int t = 0; pending && t < K_MAX_THREADS; t++) {
         k_thread *th = &p->th[t];
         if (!(pending >> t & 1) || th->state != TS_WAITING || !th->wait_cb) continue;
