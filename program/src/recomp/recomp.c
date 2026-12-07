@@ -56,7 +56,7 @@ bool recomp_paths(const psp *p, char *dir, size_t dir_cap, char *build_id, size_
     char name[32], base[RW_PATH_MAX];
     uint32_t text = p->mod.seg_addr[0], size = p->mod.seg_size[0];
     for (uint32_t a = text; a < text + size; a++) {
-        const uint8_t *pg = p->cpu.page[(a & 0x1FFFFFFFu) >> ALG_PAGE_BITS];
+        const uint8_t *pg = p->cpu->page[(a & 0x1FFFFFFFu) >> ALG_PAGE_BITS];
         h = (h ^ (pg ? pg[a & 0xFFFFu] : 0)) * 0x100000001B3ull;
     }
     h = (h ^ text) * 0x100000001B3ull;
@@ -181,7 +181,7 @@ bool recomp_build(const psp *p, const char *dir, cg_stats *st, char *msg, size_t
     cm.data_size = p->mod.end - p->mod.seg_addr[0];
     cm.entries = ents.v;
     cm.nentries = ents.n;
-    ok = cg_generate(&p->cpu, &cm, src, &files, &nfiles, st, msg, cap);
+    ok = cg_generate(p->cpu, &cm, src, &files, &nfiles, st, msg, cap);
     free(ents.v);
     if (!ok) return false;
     LOGI(SUB_CPU, "recompiler: %d functions (%llu through pointers), %llu instructions (%.1f%% as C), %llu entry points, %d files",
@@ -225,12 +225,13 @@ static const rw_rt *rt_api(void)
     return &rt;
 }
 
-bool recomp_load_file(alg_cpu *c, const char *lib, const char *build_id, uint32_t text, uint32_t size,
+bool recomp_load_file(alg_cpu **cp, const char *lib, const char *build_id, uint32_t text, uint32_t size,
                       char *msg, size_t cap)
 {
     rw_module_fn get = NULL;
     const rw_module *m;
     alg_native_fn *table;
+    alg_cpu *c;
     uint32_t used = 0;
     if (!fs_is_file(lib)) {
         snprintf(msg, cap, "%.400s is missing", lib);
@@ -265,13 +266,22 @@ bool recomp_load_file(alg_cpu *c, const char *lib, const char *build_id, uint32_
         snprintf(msg, cap, "%.400s was built for other code (ABI %u, build %s)", lib, (unsigned)m->abi, m->build_id);
         return false;
     }
+    if (!m->cpu || (m->cpu != *cp && m->cpu->native)) {
+        snprintf(msg, cap, "%.400s is in use by another machine", lib);
+        return false;
+    }
     table = calloc(size / 4 + 1, sizeof *table);
     if (!table) { snprintf(msg, cap, "out of memory"); return false; }
     for (uint32_t k = 0; k < m->count; k++) {
         uint32_t pc = m->entries[k].pc;
         if (pc - text < size && !(pc & 3)) { table[(pc - text) >> 2] = m->entries[k].fn; used++; }
     }
-    recomp_unload(c);
+    recomp_unload(*cp);
+    if (m->cpu != *cp) {
+        *m->cpu = **cp;
+        *cp = m->cpu;
+    }
+    c = *cp;
     c->native = table;
     c->native_base = text;
     c->native_count = size / 4;
@@ -306,6 +316,6 @@ bool recomp_load(psp *p, const char *dir, char *msg, size_t cap)
     hint_seen = calloc(size / 4 + 1, 1);
     hint_text = text;
     hint_words = hint_seen ? size / 4 : 0;
-    p->cpu.on_interp = on_interp;
+    p->cpu->on_interp = on_interp;
     return true;
 }

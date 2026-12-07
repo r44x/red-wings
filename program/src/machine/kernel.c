@@ -62,7 +62,7 @@ void psp_stop(psp *p, const char *fmt, ...)
     va_start(ap, fmt);
     if (!p->stop_msg[0]) vsnprintf(p->stop_msg, sizeof p->stop_msg, fmt, ap);
     va_end(ap);
-    if (!p->cpu.stop || p->cpu.stop == ALG_STOP_SYSCALL) p->cpu.stop = ALG_STOP_HOST;
+    if (!p->cpu->stop || p->cpu->stop == ALG_STOP_SYSCALL) p->cpu->stop = ALG_STOP_HOST;
 }
 
 /* ---- objects ---- */
@@ -256,7 +256,7 @@ void k_block(psp *p, k_wait w, int uid, uint64_t wake_ns, uint32_t timeout_ptr, 
         return;
     }
     th = &p->th[p->cur];
-    save_ctx(&p->cpu, &th->ctx);
+    save_ctx(p->cpu, &th->ctx);
     th->state = TS_WAITING;
     th->wait = w;
     th->wait_uid = uid;
@@ -296,13 +296,13 @@ void k_reschedule(psp *p)
         k_thread *cur = &p->th[p->cur];
         if (cur->state == TS_RUNNING) {
             if (best < 0 || p->th[best].prio >= cur->prio) return;
-            save_ctx(&p->cpu, &cur->ctx);
+            save_ctx(p->cpu, &cur->ctx);
             cur->state = TS_READY;   /* keeps its place: it was preempted, not yielding */
         }
     }
     p->cur = best;
     if (best >= 0) {
-        load_ctx(&p->cpu, &p->th[best].ctx);
+        load_ctx(p->cpu, &p->th[best].ctx);
         p->th[best].state = TS_RUNNING;
         p->switch_count++;
     }
@@ -381,7 +381,7 @@ void k_recheck_waiters(psp *p, int uid)
 
 void k_call_guest(psp *p, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t sp)
 {
-    alg_cpu *c = &p->cpu;
+    alg_cpu *c = p->cpu;
     k_ctx saved;
     alg_stop saved_stop = c->stop;
     uint32_t saved_arg = c->stop_arg, saved_stop_pc = c->stop_pc;
@@ -442,7 +442,7 @@ bool k_run_callbacks(psp *p)
         o->notify_count = 0;
         o->notify_arg = 0;
         LOGD(SUB_MACHINE, "callback %s(%d, %d)", o->name, count, arg);
-        k_call_guest(p, o->addr, (uint32_t)count, (uint32_t)arg, o->arg, p->cpu.r[29]);
+        k_call_guest(p, o->addr, (uint32_t)count, (uint32_t)arg, o->arg, p->cpu->r[29]);
         ran = true;
     }
     return ran;

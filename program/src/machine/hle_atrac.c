@@ -232,7 +232,7 @@ static void atrac_decode(psp *p)
     }
     if (ARG(2)) psp_w32(p, ARG(2), (uint32_t)n);
     if (ARG(3)) psp_w32(p, ARG(3), a->pos >= play_end(a) && !(a->loops != 0 && a->loop_end >= 0) ? 1u : 0u);
-    if (p->cpu.r[8]) psp_w32(p, p->cpu.r[8], AT_ALLDATA_IS_ON_MEMORY);   /* t0: remaining frames */
+    if (p->cpu->r[8]) psp_w32(p, p->cpu->r[8], AT_ALLDATA_IS_ON_MEMORY);   /* t0: remaining frames */
     hle_ret(p, 0);
 }
 

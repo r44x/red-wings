@@ -124,7 +124,10 @@ struct psmf_player;
 #define PSP_AUDIO_RATE 44100u
 
 struct psp {
-    alg_cpu cpu;
+    /* The CPU: cpu_own, or the recompiled module's own copy once one is loaded (recomp_load), so
+       the generated code reaches every field at a fixed address. Never cache it across a load. */
+    alg_cpu *cpu;
+    alg_cpu cpu_own;
     uint8_t *ram, *vram, *scratch;
     prx_module mod;
     psp_hle_fn hle[PRX_MAX_IMPORTS];   /* per import, NULL if not written yet */

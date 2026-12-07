@@ -25,13 +25,16 @@ bool recomp_build(const psp *p, const char *dir, cg_stats *st, char *msg, size_t
 /* True when dir holds a finished build for build_id. */
 bool recomp_built(const char *dir, const char *build_id);
 
-/* Loads a library (built for build_id) and turns native code on over [text, text + size) for c. */
-bool recomp_load_file(alg_cpu *c, const char *lib, const char *build_id, uint32_t text, uint32_t size,
+/* Loads a library (built for build_id) and turns native code on over [text, text + size) for *cp.
+   The CPU moves into the library (rw_module.cpu, where the generated code reaches it at fixed
+   addresses): *cp is copied there and *cp then points at it. One machine at a time per library. */
+bool recomp_load_file(alg_cpu **cp, const char *lib, const char *build_id, uint32_t text, uint32_t size,
                       char *msg, size_t cap);
 /* Loads the library in dir for p's module; records the functions that still run on the
    interpreter (recomp_save_hints). */
 bool recomp_load(psp *p, const char *dir, char *msg, size_t cap);
-/* Turns native code off for c (frees its table; the library stays loaded). */
+/* Turns native code off for c (frees its table; the library stays loaded, and c with it, and a
+   library's CPU is free for another machine again). */
 void recomp_unload(alg_cpu *c);
 
 /* Merges this session's interpreted entry points into <dir>/hints.txt (the next build adds them

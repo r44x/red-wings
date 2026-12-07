@@ -356,7 +356,7 @@ int game_window_run(const game_args *a)
              "%llu times far behind",
              (unsigned long long)turns, G.scale, (double)work_ns / (double)turns / 1e6, (double)worst_ns / 1e6,
              (unsigned long long)late);
-    if (G.p->cpu.native && rdir[0]) {
+    if (G.p->cpu->native && rdir[0]) {
         int learned = recomp_save_hints(rdir);
         if (learned) LOGI(SUB_LAUNCHER, "%d new entry points for the next recompile", learned);
     }

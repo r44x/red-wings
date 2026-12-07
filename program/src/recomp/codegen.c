@@ -545,11 +545,12 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
         default: break;
         }
         fprintf(f, "ea_ = R[%u] + 0x%08Xu; ", s, IMM(inst));
-        /* plain loads and stores: the fast path in place (ALG_FAST), the function for the rest */
+        /* plain loads and stores: the fast path in place (one page lookup), the function for the rest */
+        static const char *const align[5] = {"", "", " && !(ea_ & 1u)", "", " && !(ea_ & 3u)"};
         if (rd && !merge) {
             int n = rd[6] == '8' ? 1 : rd[6] == '1' ? 2 : 4;
-            fprintf(f, "pg_ = ALG_FAST(c, ea_, %du); if (pg_) v_ = ALG_LD%d(pg_); else { v_ = %s(c, ea_); if (c->stop) ",
-                    n, n * 8, rd);
+            fprintf(f, "pg_ = ALG_PG(c, ea_); if (pg_%s) v_ = ALG_LD%d(pg_ + ALG_OFF(ea_)); else { v_ = %s(c, ea_); if (c->stop) ",
+                    align[n], n * 8, rd);
             fault(e, a, npc, ns);
             fputs(" }", f);
             if (fpu) fprintf(f, " c->fpr.u[%u] = v_;", t);
@@ -560,8 +561,8 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
             if (W(t)) fprintf(f, " R[%u] = %s(v_);", t, ext);
         } else if (wr[6] != 'l' && wr[6] != 'r') {
             int n = wr[6] == '8' ? 1 : wr[6] == '1' ? 2 : 4;
-            fprintf(f, "pg_ = ALG_FAST(c, ea_, %du); if (pg_) ALG_ST%d(pg_, %s[%u]); else { %s(c, ea_, %s[%u]); if (c->stop) ",
-                    n, n * 8, fpu ? "c->fpr.u" : "R", t, wr, fpu ? "c->fpr.u" : "R", t);
+            fprintf(f, "pg_ = ALG_PG(c, ea_); if (pg_%s) ALG_ST%d(pg_ + ALG_OFF(ea_), %s[%u]); else { %s(c, ea_, %s[%u]); if (c->stop) ",
+                    align[n], n * 8, fpu ? "c->fpr.u" : "R", t, wr, fpu ? "c->fpr.u" : "R", t);
             fault(e, a, npc, ns);
             fputs(" }", f);
             if (op == 0x38 && W(t)) fprintf(f, " R[%u] = 1;", t);   /* sc always succeeds (one CPU) */
@@ -709,7 +710,7 @@ static void emit_function(em *e, uint32_t entry, u32s *table_pc, u32s *table_fn,
     explore(g, entry, true, NULL, NULL, MAX_FN_INSNS);
     qsort(g->blocks.v, g->blocks.n, sizeof *g->blocks.v, cmp_u32);
     e->entry = entry;
-    fprintf(f, "\nvoid f_%08X(alg_cpu *c)\n{\n  uint32_t tk_ = 0, tg_ = 0, ea_ = 0, v_ = 0, ex_ = 0, nx_ = 0; uint64_t ns_ = 0; uint8_t *pg_ = 0;\n"
+    fprintf(f, "\nvoid f_%08X(alg_cpu *c_)\n{\n  (void)c_;\n  uint32_t tk_ = 0, tg_ = 0, ea_ = 0, v_ = 0, ex_ = 0, nx_ = 0; uint64_t ns_ = 0; uint8_t *pg_ = 0;\n"
                "  switch (c->pc) {\n", entry);
     for (size_t k = 0; k < g->blocks.n; k++) {
         fprintf(f, "  case 0x%08Xu: goto L_%08X;\n", g->blocks.v[k], g->blocks.v[k]);
@@ -730,7 +731,13 @@ static const char HEADER[] =
     "#define R c->r\n"
     "extern const rw_rt *rw_rt_g;\n"
     "static inline alg_native_fn rw_find(alg_cpu *c, uint32_t pc)\n"
-    "{ uint32_t i = (pc - c->native_base) >> 2; return !(pc & 3) && i < c->native_count ? c->native[i] : (alg_native_fn)0; }\n";
+    "{ uint32_t i = (pc - c->native_base) >> 2; return !(pc & 3) && i < c->native_count ? c->native[i] : (alg_native_fn)0; }\n"
+    /* The CPU at a fixed address (the module's own, rw_module.cpu): TinyCC keeps nothing in
+       registers, so through a pointer every field costs a load of the pointer, an add and the
+       access; at a fixed address it is one access. */
+    "#ifndef _WIN32\n__attribute__((visibility(\"hidden\")))\n#endif\n"
+    "extern alg_cpu rw_cpu;\n"
+    "#define c (&rw_cpu)\n";
 
 static char *dup_path(const char *s)
 {
@@ -828,11 +835,13 @@ bool cg_generate(const alg_cpu *c, const cg_module *m, const char *out_dir, char
     }
     fputs(HEADER, f);
     fputs("const rw_rt *rw_rt_g;\n"
+          "#ifndef _WIN32\n__attribute__((visibility(\"hidden\")))\n#endif\n"
+          "alg_cpu rw_cpu;\n"
           "double rw_m_nearbyint(double x) { return rw_rt_g->f_nearbyint(x); }\n"
           "double rw_m_trunc(double x) { return rw_rt_g->f_trunc(x); }\n"
           "double rw_m_ceil(double x) { return rw_rt_g->f_ceil(x); }\n"
           "double rw_m_floor(double x) { return rw_rt_g->f_floor(x); }\n", f);
-    for (size_t k = 0; k < funcs.n; k++) fprintf(f, "void f_%08X(alg_cpu *c);\n", funcs.v[k]);
+    for (size_t k = 0; k < funcs.n; k++) fprintf(f, "void f_%08X(alg_cpu *c_);\n", funcs.v[k]);
     {
         /* the table, sorted by pc; a block two functions share goes to the first */
         size_t n = tpc.n, kept = 0;
@@ -848,7 +857,7 @@ bool cg_generate(const alg_cpu *c, const cg_module *m, const char *out_dir, char
             kept++;
         }
         if (!kept) fputs("  {0u, 0},\n", f);
-        fprintf(f, "};\nstatic const rw_module rw_mod = {RW_MODULE_ABI, \"%s\", %uu, rw_entries};\n"
+        fprintf(f, "};\nstatic const rw_module rw_mod = {RW_MODULE_ABI, \"%s\", %uu, rw_entries, &rw_cpu};\n"
                    "#if defined(_WIN32)\n__declspec(dllexport)\n#else\n__attribute__((visibility(\"default\")))\n#endif\n"
                    "const rw_module *rw_module_main(const rw_rt *rt)\n"
                    "{\n  if (!rt || rt->abi != RW_MODULE_ABI) return 0;\n  rw_rt_g = rt;\n  return &rw_mod;\n}\n",

@@ -299,7 +299,7 @@ static void io_getstat(psp *p)
     } else {
         hle_ret(p, IO_ENOENT);
     }
-    LOGD(SUB_FILES, "sceIoGetstat(\"%s\") -> 0x%08X", path, p->cpu.r[2]);
+    LOGD(SUB_FILES, "sceIoGetstat(\"%s\") -> 0x%08X", path, p->cpu->r[2]);
 }
 
 typedef struct { io_dirent *e; int n, cap; const char *base; } listing;

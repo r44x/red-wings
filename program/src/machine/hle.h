@@ -40,11 +40,11 @@
 #define IO_EMFILE 0x80010018u
 #define IO_EINVAL 0x80010016u
 
-#define ARG(n) (p->cpu.r[4 + (n)])
+#define ARG(n) (p->cpu->r[4 + (n)])
 /* Calls that wait or act on the calling thread can't run inside an interrupt handler. */
 #define NEED_THREAD() do { if (p->cur < 0 || p->in_call) { hle_ret(p, KE_CAN_NOT_WAIT); return; } } while (0)
-static inline void hle_ret(psp *p, uint32_t v) { p->cpu.r[2] = v; }
-static inline void hle_ret64(psp *p, uint64_t v) { p->cpu.r[2] = (uint32_t)v; p->cpu.r[3] = (uint32_t)(v >> 32); }
+static inline void hle_ret(psp *p, uint32_t v) { p->cpu->r[2] = v; }
+static inline void hle_ret64(psp *p, uint64_t v) { p->cpu->r[2] = (uint32_t)v; p->cpu->r[3] = (uint32_t)(v >> 32); }
 
 /* Host pointer to n bytes of guest memory (RAM, VRAM or scratchpad), NULL if not all inside. */
 uint8_t *psp_ptr(const psp *p, uint32_t addr, uint32_t n);

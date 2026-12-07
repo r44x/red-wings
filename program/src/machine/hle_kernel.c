@@ -446,7 +446,7 @@ static void alloc_partition_memory(psp *p)
     psp_str(p, ARG(1), name, sizeof name);
     if (ARG(0) != 2 && ARG(0) != 6) { psp_stop(p, "sceKernelAllocPartitionMemory in partition %u (%s)", ARG(0), name); return; }
     hle_ret(p, k_alloc(p, ARG(3), (int)ARG(2), ARG(4), name));
-    LOGD(SUB_MACHINE, "alloc %s: 0x%X bytes type %u -> 0x%08X", name, ARG(3), ARG(2), p->cpu.r[2]);
+    LOGD(SUB_MACHINE, "alloc %s: 0x%X bytes type %u -> 0x%08X", name, ARG(3), ARG(2), p->cpu->r[2]);
 }
 
 static void free_partition_memory(psp *p)

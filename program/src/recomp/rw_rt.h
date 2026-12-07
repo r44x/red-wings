@@ -13,7 +13,7 @@
 #include "cpu/allegrex.h"
 #endif
 
-#define RW_MODULE_ABI 2
+#define RW_MODULE_ABI 3
 
 typedef struct {
     uint32_t abi;                              /* RW_MODULE_ABI the program was built with */
@@ -38,6 +38,8 @@ typedef struct {
     const char *build_id;                      /* what it was generated from (see recomp.c) */
     uint32_t count;
     const rw_entry *entries;                   /* sorted by pc */
+    alg_cpu *cpu;                              /* the CPU the generated code works on (rw_cpu): the
+                                                  program moves its machine's CPU here on loading */
 } rw_module;
 
 /* Each module exports: const rw_module *rw_module_main(const rw_rt *rt). */

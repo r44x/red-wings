@@ -42,6 +42,9 @@ static inline uint8_t *alg_host(alg_cpu *c, uint32_t a, uint32_t n)
    alg_rd / alg_wr take the access, faulting as they do. The generated code uses it in place because
    TinyCC inlines nothing (a call per load, three deep, was most of its time). */
 #define ALG_PAGE_OF(c, a) ((c)->page[((a) & 0x1FFFFFFFu) >> ALG_PAGE_BITS])
+/* The generated code's form (codegen 5): the page once (NULL: not mapped), then the offset in it. */
+#define ALG_PG(c, a) ALG_PAGE_OF(c, a)
+#define ALG_OFF(a) ((a) & ((1u << ALG_PAGE_BITS) - 1u))
 #define ALG_FAST(c, a, n) (((a) & ((n) - 1u)) || !ALG_PAGE_OF(c, a) ? (uint8_t *)0 :                            ALG_PAGE_OF(c, a) + ((a) & ((1u << ALG_PAGE_BITS) - 1u)))
 /* Loads and stores at host bytes p from ALG_FAST (aligned), in one host access each: the generated
    code runs on little-endian hosts only (x86-64, ARM64), where these are the guest's byte order. */

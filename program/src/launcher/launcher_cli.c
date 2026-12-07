@@ -811,8 +811,8 @@ static int cmd_boot(int argc, char **argv)
     }
     why = psp_run_steps(p, steps);
     psp_report(p, why, stdout);
-    if (p->cpu.native) {
-        const alg_cpu *c = &p->cpu;
+    if (p->cpu->native) {
+        const alg_cpu *c = p->cpu;
         uint64_t nat = c->native_steps - c->single_steps;
         printf("code:    %.2f%% of %llu instructions ran as recompiled code (%llu native, %llu handed to the interpreter)\n",
                c->steps ? 100.0 * (double)nat / (double)c->steps : 0.0, (unsigned long long)c->steps,
@@ -877,9 +877,9 @@ static int cmd_disasm(int argc, char **argv)
     if (addr < p->mod.base) addr += p->mod.base;   /* an offset in the module (+xxxxxx) */
     for (uint32_t i = 0; i < count; i++, addr += 4) {
         char text[96];
-        uint32_t w = alg_rd32(&p->cpu, addr);
+        uint32_t w = alg_rd32(p->cpu, addr);
         const char *name = NULL;
-        if (p->cpu.stop) break;
+        if (p->cpu->stop) break;
         alg_disasm(w, addr, text, sizeof text);
         /* calls to import stubs: name the function */
         if ((w >> 26) == 3) {

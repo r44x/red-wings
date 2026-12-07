@@ -25,15 +25,16 @@ psp *psp_create(void)
 {
     psp *p = calloc(1, sizeof *p);
     if (!p) return NULL;
+    p->cpu = &p->cpu_own;
     p->ram = calloc(1, PSP_RAM_SIZE);
     p->vram = calloc(1, PSP_VRAM_SIZE);
     p->scratch = calloc(1, 0x10000u);
     if (!p->ram || !p->vram || !p->scratch) { psp_destroy(p); return NULL; }
-    map(&p->cpu, PSP_RAM_BASE, p->ram, PSP_RAM_SIZE);
-    map(&p->cpu, PSP_VRAM_BASE, p->vram, PSP_VRAM_SIZE);
+    map(p->cpu, PSP_RAM_BASE, p->ram, PSP_RAM_SIZE);
+    map(p->cpu, PSP_VRAM_BASE, p->vram, PSP_VRAM_SIZE);
     /* VRAM is mirrored four times over 0x04000000-0x047FFFFF (swizzled views); same memory here */
-    for (uint32_t m = 1; m < 4; m++) map(&p->cpu, PSP_VRAM_BASE + m * PSP_VRAM_SIZE, p->vram, PSP_VRAM_SIZE);
-    map(&p->cpu, PSP_SCRATCH_BASE, p->scratch, 0x10000u);   /* 16 KiB used; the page is 64 KiB */
+    for (uint32_t m = 1; m < 4; m++) map(p->cpu, PSP_VRAM_BASE + m * PSP_VRAM_SIZE, p->vram, PSP_VRAM_SIZE);
+    map(p->cpu, PSP_SCRATCH_BASE, p->scratch, 0x10000u);   /* 16 KiB used; the page is 64 KiB */
     p->stop_import = -1;
     p->cur = -1;
     p->language = 1;
@@ -61,7 +62,8 @@ void psp_destroy(psp *p)
     free(p->ram);
     free(p->vram);
     free(p->scratch);
-    free(p->cpu.native);   /* the recompiled code's table (recomp/recomp.c) */
+    free(p->cpu->native);   /* the recompiled code's table (recomp/recomp.c); a module's CPU is free again */
+    p->cpu->native = NULL;
     free(p);
 }
 
@@ -92,7 +94,7 @@ static void bind_hle(psp *p)
 bool psp_load(psp *p, const uint8_t *elf, size_t n, const char *dump, const char *ms_root, char *err, size_t cap)
 {
     static const char boot_path[] = "disc0:/PSP_GAME/SYSDIR/EBOOT.BIN";
-    alg_cpu *c = &p->cpu;
+    alg_cpu *c = p->cpu;
     uint32_t path_addr = PSP_RAM_BASE + 0x200u, prio = 0x20, stack = 0x40000, attr = 0x80000000u;
     uint32_t uid;
     if (!prx_load(c, elf, n, PSP_LOAD_BASE, &p->mod, err, cap)) return false;
@@ -142,7 +144,7 @@ bool psp_load(psp *p, const uint8_t *elf, size_t n, const char *dump, const char
 
 bool psp_dispatch(psp *p, uint32_t code)
 {
-    alg_cpu *c = &p->cpu;
+    alg_cpu *c = p->cpu;
     uint32_t idx = code - PRX_SYSCALL_BASE;
     p->syscalls++;
     if (code == PSP_SC_THREAD_RETURN) {
@@ -183,14 +185,14 @@ static void run_waiting_callbacks(psp *p)
         /* run them on that thread's stack, as the thread would while it waits */
         {
             int keep = p->cur;
-            uint32_t keep_regs[32], keep_pc = p->cpu.pc, keep_npc = p->cpu.npc;
-            memcpy(keep_regs, p->cpu.r, sizeof keep_regs);
+            uint32_t keep_regs[32], keep_pc = p->cpu->pc, keep_npc = p->cpu->npc;
+            memcpy(keep_regs, p->cpu->r, sizeof keep_regs);
             p->cur = t;
-            p->cpu.r[29] = th->ctx.r[29];
+            p->cpu->r[29] = th->ctx.r[29];
             k_run_callbacks(p);
-            memcpy(p->cpu.r, keep_regs, sizeof keep_regs);
-            p->cpu.pc = keep_pc;
-            p->cpu.npc = keep_npc;
+            memcpy(p->cpu->r, keep_regs, sizeof keep_regs);
+            p->cpu->pc = keep_pc;
+            p->cpu->npc = keep_npc;
             p->cur = keep;
         }
     }
@@ -239,7 +241,7 @@ static uint64_t next_event_ns(const psp *p)
 
 psp_run psp_run_steps(psp *p, uint64_t max_steps)
 {
-    alg_cpu *c = &p->cpu;
+    alg_cpu *c = p->cpu;
     uint64_t end = c->steps + max_steps, idle_since = p->vblanks;
     p->stop_import = -1;
     for (;;) {
@@ -308,7 +310,7 @@ void psp_report(const psp *p, psp_run why, FILE *out)
     static const char *const states[] = {"free", "dormant", "ready", "running", "waiting"};
     static const char *const waits[] = {"", "sleep", "delay", "thread end", "semaphore", "event flag", "mutex",
                                         "lw mutex", "vblank", "audio", "io", "umd", "ge"};
-    const alg_cpu *c = &p->cpu;
+    const alg_cpu *c = p->cpu;
     unsigned n;
     fprintf(out, "steps:   %llu instructions, %llu system calls, %llu vblanks (%.2f s of PSP time), %llu frames shown\n",
             (unsigned long long)c->steps, (unsigned long long)p->syscalls, (unsigned long long)p->vblanks,

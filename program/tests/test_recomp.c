@@ -144,7 +144,8 @@ static uint8_t code[CODE_PAGES][0x10000];
 static uint8_t data0[0x10000];
 
 typedef struct {
-    alg_cpu c;
+    alg_cpu own;
+    alg_cpu *c;   /* own, or the module's CPU once loaded */
     uint8_t code[CODE_PAGES][0x10000];
     uint8_t data[0x10000];
 } machine;
@@ -152,9 +153,9 @@ static machine ma, mb;
 
 static void map(machine *m)
 {
-    memset(m->c.page, 0, sizeof m->c.page);
-    for (int p = 0; p < CODE_PAGES; p++) m->c.page[((CODE & 0x1FFFFFFFu) >> ALG_PAGE_BITS) + p] = m->code[p];
-    m->c.page[(DATA & 0x1FFFFFFFu) >> ALG_PAGE_BITS] = m->data;
+    memset(m->c->page, 0, sizeof m->c->page);
+    for (int p = 0; p < CODE_PAGES; p++) m->c->page[((CODE & 0x1FFFFFFFu) >> ALG_PAGE_BITS) + p] = m->code[p];
+    m->c->page[(DATA & 0x1FFFFFFFu) >> ALG_PAGE_BITS] = m->data;
 }
 
 static float rnd_float(void)
@@ -187,7 +188,7 @@ static int diffs;
 
 static void compare(const machine *a, const machine *b, int prog, int run, int slice)
 {
-    const alg_cpu *x = &a->c, *y = &b->c;
+    const alg_cpu *x = a->c, *y = b->c;
     char what[256] = "";
     if (memcmp(x->r, y->r, sizeof x->r)) {
         for (int r = 0; r < 32; r++)
@@ -244,6 +245,8 @@ int main(void)
         }
     }
     for (int k = 0; k < 0x10000; k++) data0[k] = (uint8_t)rnd();
+    ma.c = &ma.own;
+    mb.c = &mb.own;
     memcpy(ma.code, code, sizeof code);
     map(&ma);
 
@@ -257,7 +260,7 @@ int main(void)
     if (!fs_exe_dir(dir) || !fs_join(src, dir, "recomp_test") || !fs_join(lib, src, "test" RW_TEST_LIB_EXT) ||
         !fs_join(log, src, "build.log")) return 1;
     fs_remove(lib);
-    if (!cg_generate(&ma.c, &m, src, &files, &nfiles, &st, msg, sizeof msg)) {
+    if (!cg_generate(ma.c, &m, src, &files, &nfiles, &st, msg, sizeof msg)) {
         fprintf(stderr, "generate: %s\n", msg);
         return 1;
     }
@@ -279,26 +282,26 @@ int main(void)
             memcpy(mb.data, data0, sizeof data0);
             map(&ma);
             map(&mb);
-            start_state(&ma.c, entries[p]);
+            start_state(ma.c, entries[p]);
             rng = seed;
-            start_state(&mb.c, entries[p]);
-            if (!mb.c.native && !recomp_load_file(&mb.c, lib, "test", CODE, CODE_SIZE, msg, sizeof msg)) {
+            start_state(mb.c, entries[p]);
+            if (!mb.c->native && !recomp_load_file(&mb.c, lib, "test", CODE, CODE_SIZE, msg, sizeof msg)) {
                 fprintf(stderr, "load: %s\n", msg);
                 return 1;
             }
-            mb.c.native_steps = mb.c.single_steps = 0;
+            mb.c->native_steps = mb.c->single_steps = 0;
             for (int slice = 0; slice < 200; slice++) {
                 uint64_t n = pick(8) ? 1 + pick(400) : 1 + pick(8);
-                alg_run(&ma.c, n);
-                alg_run(&mb.c, n);
+                alg_run(ma.c, n);
+                alg_run(mb.c, n);
                 compare(&ma, &mb, p, run, slice);
-                if (diffs || ma.c.steps >= MAX_STEPS) break;
-                if (ma.c.stop != ALG_STOP_STEPS && ma.c.stop != ALG_STOP_SYSCALL) break;
-                ma.c.stop = mb.c.stop = ALG_RUNNING;
+                if (diffs || ma.c->steps >= MAX_STEPS) break;
+                if (ma.c->stop != ALG_STOP_STEPS && ma.c->stop != ALG_STOP_SYSCALL) break;
+                ma.c->stop = mb.c->stop = ALG_RUNNING;
             }
-            total += mb.c.steps;
-            native += mb.c.native_steps - mb.c.single_steps;
-            single += mb.c.single_steps;
+            total += mb.c->steps;
+            native += mb.c->native_steps - mb.c->single_steps;
+            single += mb.c->single_steps;
             if (diffs) break;
         }
         if (diffs) break;
@@ -307,6 +310,6 @@ int main(void)
            (unsigned long long)total, total ? 100.0 * (double)native / (double)total : 0.0, (unsigned long long)single, diffs);
     CHECK(diffs == 0);
     CHECK(native > total / 2);
-    recomp_unload(&mb.c);
+    recomp_unload(mb.c);
     TEST_DONE();
 }
