@@ -315,6 +315,8 @@ static void host_apply(void *user, const char *key, const char *value)
         if (sscanf(value, "%dx%d", &w, &h) == 2 && !win_fullscreen()) SDL_SetWindowSize(win_sdl_window(), w, h);
     } else if (strcmp(key, "video_vsync") == 0) {
         win_set_vsync(strcmp(value, "0") != 0);
+    } else if (strcmp(key, "video_aspect") == 0) {   /* the picture_shape builtin */
+        win_set_stretch(strcmp(value, "fill") == 0);
     } else if (strcmp(key, "audio_volume") == 0) {
         sound_set_volume((float)atof(value) / 100.0f);
     }
@@ -366,8 +368,8 @@ bool ovh_init(const ovh_config *cfg, char *err, size_t cap)
     {
         /* what the window does is set from the start */
         const ov_row *wm = ov_def_window_mode(&H.def);
-        const char *keys[] = {wm ? wm->ini : "video_window", "video_vsync", "audio_volume"};
-        for (size_t i = 0; i < 3; i++)
+        const char *keys[] = {wm ? wm->ini : "video_window", "video_vsync", "video_aspect", "audio_volume"};
+        for (size_t i = 0; i < 4; i++)
             if (ov_def_find_ini(&H.def, keys[i], NULL)) host_apply(NULL, keys[i], overlay_value(&H.ov, keys[i]));
     }
     {

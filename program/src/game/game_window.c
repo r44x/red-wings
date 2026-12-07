@@ -74,7 +74,6 @@ static void apply(void *user, const char *key, const char *value)
     (void)user;
     if (strcmp(key, "video_render_scale") == 0) G.scale = strcmp(value, "2") == 0 ? 2 : 1;
     else if (strcmp(key, "video_smooth") == 0) G.smooth = strcmp(value, "0") != 0;
-    else if (strcmp(key, "video_aspect") == 0) win_set_stretch(strcmp(value, "fill") == 0);
 }
 
 static uint8_t *read_all(const char *path, size_t *n)
@@ -233,7 +232,6 @@ int game_window_run(const game_args *a)
     win_set_event_hook(ovh_event);
     G.scale = strcmp(setting("video_render_scale"), "2") == 0 ? 2 : 1;
     G.smooth = strcmp(setting("video_smooth"), "0") != 0;
-    win_set_stretch(strcmp(setting("video_aspect"), "fill") == 0);
     configure_input();
     psp_set_render_scale(G.p, G.scale);
     LOGI(SUB_LAUNCHER, "playing %s at %dx", a->title_id, G.scale);

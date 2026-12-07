@@ -15,9 +15,7 @@
       {"type": "segmented", "id": "render_scale", "label": "Internal resolution", "ini": "video_render_scale", "default": "1",
        "help": "1x draws at the PSP's own 480 x 272. 2x draws everything at 960 x 544: sharper, and about twice the work.",
        "choices": [{"label": "1x", "value": "1"}, {"label": "2x", "value": "2"}]},
-      {"type": "segmented", "id": "aspect", "label": "Picture shape", "ini": "video_aspect", "default": "fit", "live": true,
-       "help": "Keep the PSP's shape (30:17, within 1% of 16:9), or fill the whole window.",
-       "choices": [{"label": "Keep shape", "value": "fit"}, {"label": "Fill window", "value": "fill"}]},
+      {"builtin": "picture_shape", "id": "aspect", "help": "Keep the PSP's shape (30:17, within 1% of 16:9), or fill the whole window."},
       {"type": "toggle", "id": "smooth", "label": "Smooth scaling", "ini": "video_smooth", "default": "1", "live": true,
        "help": "Blends pixels as the picture is scaled up. Off keeps them sharp but uneven in size."}
     ],

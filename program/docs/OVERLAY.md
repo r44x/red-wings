@@ -138,7 +138,9 @@ Keys in the ini:
 - bindings `p<N>_key_<id>` (SDL key names, a stick as four, `W,S,A,D`) and `p<N>_pad_<id>` (`south`, `lb`, `stick_l` ...); an unbound action is empty;
 - `players`, `p<N>_device` (`auto`, `keyboard`, `none` or `pad:<SDL GUID>`) and `p<N>_prompts` (`auto` or a family).
 
-Built-in rows: `window_mode`, `resolution`, `frame_rate`, `vsync`, `master_volume`, `input_device`, `button_prompts`, `open_saves`, `save_stats`, `separator`, `export_saves`, `import_saves`, `reset_recompilation`, `about`, `resume`, `restart`, `back_to_launcher`, `quit`. `"visible_if": null` drops a built-in row's condition.
+The game window applies the bindings itself, each time the overlay closes: `input_configure_names` (`platform/input.h`) with the `p1_key_<id>` values, and `input_configure_pad` with the `p1_pad_<id>` names (a stick or trigger counts as pressed past half its travel; NULL goes back to the pad's buttons by position). Red Wings' `game/game_window.c` (`configure_input`) is the example.
+
+Built-in rows: `window_mode`, `resolution`, `frame_rate`, `vsync`, `picture_shape`, `master_volume`, `input_device`, `button_prompts`, `open_saves`, `save_stats`, `separator`, `export_saves`, `import_saves`, `reset_recompilation`, `about`, `resume`, `restart`, `back_to_launcher`, `quit`. `"visible_if": null` drops a built-in row's condition. The host applies `window_mode`, `vsync`, `picture_shape` (`video_aspect`: `fit` keeps the game's shape, `fill` stretches it to the window, `win_set_stretch`) and `master_volume` itself; a project's own `apply` hook gets every key too.
 
 ## Seeing it
 
