@@ -37,6 +37,21 @@ static inline uint8_t *alg_host(alg_cpu *c, uint32_t a, uint32_t n)
     return p + (m & 0xFFFFu);
 }
 
+/* A load's or store's fast path as an expression: the host bytes of an access of n (1, 2 or 4) bytes
+   at a when a is aligned to n and its page is mapped (it can't straddle a page then), else NULL and
+   alg_rd / alg_wr take the access, faulting as they do. The generated code uses it in place because
+   TinyCC inlines nothing (a call per load, three deep, was most of its time). */
+#define ALG_PAGE_OF(c, a) ((c)->page[((a) & 0x1FFFFFFFu) >> ALG_PAGE_BITS])
+#define ALG_FAST(c, a, n) (((a) & ((n) - 1u)) || !ALG_PAGE_OF(c, a) ? (uint8_t *)0 :                            ALG_PAGE_OF(c, a) + ((a) & ((1u << ALG_PAGE_BITS) - 1u)))
+/* Loads and stores at host bytes p from ALG_FAST (aligned), in one host access each: the generated
+   code runs on little-endian hosts only (x86-64, ARM64), where these are the guest's byte order. */
+#define ALG_LD8(p) ((uint32_t)*(const uint8_t *)(p))
+#define ALG_LD16(p) ((uint32_t)*(const uint16_t *)(const void *)(p))
+#define ALG_LD32(p) (*(const uint32_t *)(const void *)(p))
+#define ALG_ST8(p, v) (*(uint8_t *)(p) = (uint8_t)(v))
+#define ALG_ST16(p, v) (*(uint16_t *)(void *)(p) = (uint16_t)(v))
+#define ALG_ST32(p, v) (*(uint32_t *)(void *)(p) = (uint32_t)(v))
+
 static inline bool alg_aligned(alg_cpu *c, uint32_t a, uint32_t n)
 {
     if (a & (n - 1)) {
@@ -125,7 +140,11 @@ static inline uint32_t alg_sub_trap(alg_cpu *c, uint32_t a, uint32_t b)
     return r;
 }
 
-static inline uint32_t alg_slt(uint32_t a, uint32_t b) { return (int32_t)a < (int32_t)b; }
+/* slt, seb and seh as expressions too, for the generated code (the functions are the same) */
+#define ALG_SLT(a, b) ((uint32_t)((int32_t)(a) < (int32_t)(b)))
+#define ALG_SEB(a) ((uint32_t)(int32_t)(int8_t)(uint8_t)(a))
+#define ALG_SEH(a) ((uint32_t)(int32_t)(int16_t)(uint16_t)(a))
+static inline uint32_t alg_slt(uint32_t a, uint32_t b) { return ALG_SLT(a, b); }
 static inline uint32_t alg_sltu(uint32_t a, uint32_t b) { return a < b; }
 static inline uint32_t alg_sra(uint32_t a, uint32_t s) { s &= 31; return (uint32_t)(int32_t)a >> s | (a >> 31 && s ? ~0u << (32 - s) : 0); }
 static inline uint32_t alg_rotr(uint32_t a, uint32_t s) { s &= 31; return s ? a >> s | a << (32 - s) : a; }
@@ -140,8 +159,8 @@ static inline uint32_t alg_clz(uint32_t a)
     return n;
 }
 
-static inline uint32_t alg_seb(uint32_t a) { return (uint32_t)(int32_t)(int8_t)(uint8_t)a; }
-static inline uint32_t alg_seh(uint32_t a) { return (uint32_t)(int32_t)(int16_t)(uint16_t)a; }
+static inline uint32_t alg_seb(uint32_t a) { return ALG_SEB(a); }
+static inline uint32_t alg_seh(uint32_t a) { return ALG_SEH(a); }
 static inline uint32_t alg_wsbh(uint32_t a) { return (a & 0xFF00FF00u) >> 8 | (a & 0x00FF00FFu) << 8; }
 static inline uint32_t alg_wsbw(uint32_t a) { return a >> 24 | (a >> 8 & 0xFF00u) | (a << 8 & 0xFF0000u) | a << 24; }
 

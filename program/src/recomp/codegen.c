@@ -446,7 +446,7 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
         case 0x25: if (W(d)) fprintf(f, "R[%u] = R[%u] | R[%u];", d, s, t); break;
         case 0x26: if (W(d)) fprintf(f, "R[%u] = R[%u] ^ R[%u];", d, s, t); break;
         case 0x27: if (W(d)) fprintf(f, "R[%u] = ~(R[%u] | R[%u]);", d, s, t); break;
-        case 0x2A: if (W(d)) fprintf(f, "R[%u] = alg_slt(R[%u], R[%u]);", d, s, t); break;
+        case 0x2A: if (W(d)) fprintf(f, "R[%u] = ALG_SLT(R[%u], R[%u]);", d, s, t); break;
         case 0x2B: if (W(d)) fprintf(f, "R[%u] = R[%u] < R[%u];", d, s, t); break;
         case 0x2C: if (W(d)) fprintf(f, "R[%u] = alg_max(R[%u], R[%u]);", d, s, t); break;
         case 0x2D: if (W(d)) fprintf(f, "R[%u] = alg_min(R[%u], R[%u]);", d, s, t); break;
@@ -470,7 +470,7 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
         if (W(t)) fprintf(f, " R[%u] = v_;", t);
         break;
     case 0x09: if (W(t)) fprintf(f, "R[%u] = R[%u] + 0x%08Xu;", t, s, IMM(inst)); break;
-    case 0x0A: if (W(t)) fprintf(f, "R[%u] = alg_slt(R[%u], 0x%08Xu);", t, s, IMM(inst)); break;
+    case 0x0A: if (W(t)) fprintf(f, "R[%u] = ALG_SLT(R[%u], 0x%08Xu);", t, s, IMM(inst)); break;
     case 0x0B: if (W(t)) fprintf(f, "R[%u] = R[%u] < 0x%08Xu;", t, s, IMM(inst)); break;
     case 0x0C: if (W(t)) fprintf(f, "R[%u] = R[%u] & 0x%Xu;", t, s, IMMU(inst)); break;
     case 0x0D: if (W(t)) fprintf(f, "R[%u] = R[%u] | 0x%Xu;", t, s, IMMU(inst)); break;
@@ -517,7 +517,7 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
         case 0x00: if (W(t)) fprintf(f, "R[%u] = alg_ext(R[%u], %u, %u);", t, s, sa, d + 1); break;
         case 0x04: if (W(t)) fprintf(f, "R[%u] = alg_ins(R[%u], R[%u], %u, %u);", t, t, s, sa, d - sa + 1); break;
         default: {
-            const char *fn = sa == 0x02 ? "alg_wsbh" : sa == 0x03 ? "alg_wsbw" : sa == 0x10 ? "alg_seb" : sa == 0x14 ? "alg_bitrev" : "alg_seh";
+            const char *fn = sa == 0x02 ? "alg_wsbh" : sa == 0x03 ? "alg_wsbw" : sa == 0x10 ? "ALG_SEB" : sa == 0x14 ? "alg_bitrev" : "ALG_SEH";
             if (W(d)) fprintf(f, "R[%u] = %s(R[%u]);", d, fn, t);
             break;
         }
@@ -545,16 +545,29 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
         default: break;
         }
         fprintf(f, "ea_ = R[%u] + 0x%08Xu; ", s, IMM(inst));
-        if (rd) {
-            if (merge) fprintf(f, "v_ = %s(c, ea_, R[%u]); if (c->stop) ", rd, t);
-            else fprintf(f, "v_ = %s(c, ea_); if (c->stop) ", rd);
+        /* plain loads and stores: the fast path in place (ALG_FAST), the function for the rest */
+        if (rd && !merge) {
+            int n = rd[6] == '8' ? 1 : rd[6] == '1' ? 2 : 4;
+            fprintf(f, "pg_ = ALG_FAST(c, ea_, %du); if (pg_) v_ = ALG_LD%d(pg_); else { v_ = %s(c, ea_); if (c->stop) ",
+                    n, n * 8, rd);
             fault(e, a, npc, ns);
+            fputs(" }", f);
             if (fpu) fprintf(f, " c->fpr.u[%u] = v_;", t);
-            else if (W(t)) fprintf(f, " R[%u] = %s(v_);", t, ext);
-        } else {
-            fprintf(f, "%s(c, ea_, %s[%u]); if (c->stop) ", wr, fpu ? "c->fpr.u" : "R", t);
+            else if (W(t)) fprintf(f, " R[%u] = %s(v_);", t, ext[0] ? (ext[6] == 'b' ? "ALG_SEB" : "ALG_SEH") : "");
+        } else if (rd) {
+            fprintf(f, "v_ = %s(c, ea_, R[%u]); if (c->stop) ", rd, t);
             fault(e, a, npc, ns);
+            if (W(t)) fprintf(f, " R[%u] = %s(v_);", t, ext);
+        } else if (wr[6] != 'l' && wr[6] != 'r') {
+            int n = wr[6] == '8' ? 1 : wr[6] == '1' ? 2 : 4;
+            fprintf(f, "pg_ = ALG_FAST(c, ea_, %du); if (pg_) ALG_ST%d(pg_, %s[%u]); else { %s(c, ea_, %s[%u]); if (c->stop) ",
+                    n, n * 8, fpu ? "c->fpr.u" : "R", t, wr, fpu ? "c->fpr.u" : "R", t);
+            fault(e, a, npc, ns);
+            fputs(" }", f);
             if (op == 0x38 && W(t)) fprintf(f, " R[%u] = 1;", t);   /* sc always succeeds (one CPU) */
+        } else {
+            fprintf(f, "%s(c, ea_, R[%u]); if (c->stop) ", wr, t);
+            fault(e, a, npc, ns);
         }
         break;
     }
@@ -696,7 +709,7 @@ static void emit_function(em *e, uint32_t entry, u32s *table_pc, u32s *table_fn,
     explore(g, entry, true, NULL, NULL, MAX_FN_INSNS);
     qsort(g->blocks.v, g->blocks.n, sizeof *g->blocks.v, cmp_u32);
     e->entry = entry;
-    fprintf(f, "\nvoid f_%08X(alg_cpu *c)\n{\n  uint32_t tk_ = 0, tg_ = 0, ea_ = 0, v_ = 0, ex_ = 0, nx_ = 0; uint64_t ns_ = 0;\n"
+    fprintf(f, "\nvoid f_%08X(alg_cpu *c)\n{\n  uint32_t tk_ = 0, tg_ = 0, ea_ = 0, v_ = 0, ex_ = 0, nx_ = 0; uint64_t ns_ = 0; uint8_t *pg_ = 0;\n"
                "  switch (c->pc) {\n", entry);
     for (size_t k = 0; k < g->blocks.n; k++) {
         fprintf(f, "  case 0x%08Xu: goto L_%08X;\n", g->blocks.v[k], g->blocks.v[k]);
