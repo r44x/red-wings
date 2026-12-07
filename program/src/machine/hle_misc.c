@@ -359,7 +359,20 @@ static void screenshot_init_start(psp *p) { not_yet(p, "sceUtilityScreenshotInit
 static void screenshot_get_status(psp *p) { dlg_get_status(p, DLG_SCREENSHOT); }
 static void screenshot_update(psp *p) { dlg_update(p, DLG_SCREENSHOT); }
 static void screenshot_shutdown_start(psp *p) { dlg_shutdown(p, DLG_SCREENSHOT); }
-static void install_init_start(psp *p) { not_yet(p, "sceUtilityGamedataInstallInitStart"); }
+/* Data Install (the main menu's last entry) copies the disc's PGD-encrypted INSDIR/PAC1.BIN to
+   ms0:/PSP/SAVEDATA/<id>Install/ so a PSP reads less from the UMD. Here the extracted disc already
+   is the fast copy and the project holds no keys, so nothing is copied: the utility ends at once
+   as if the player cancelled it (common.result 1): the game says "An error has occurred. Data Install
+   cancelled." and returns to its menu, still reading USRDIR. A result of 0 isn't enough: the game then
+   waits at "0 percent complete" for the progress a real install reports (US, +11C0AC reads +0x55C). */
+static void install_init_start(psp *p)
+{
+    if (p->dlg_status[DLG_INSTALL] != 0) { hle_ret(p, 0x80110004u); return; }
+    LOGI(SUB_MACHINE, "data install: not needed (the disc's files are read from the drive), answered as cancelled");
+    dlg_start(p, DLG_INSTALL);
+    p->dlg_result[DLG_INSTALL] = 1;
+    hle_ret(p, 0);
+}
 static void install_get_status(psp *p) { dlg_get_status(p, DLG_INSTALL); }
 static void install_update(psp *p) { dlg_update(p, DLG_INSTALL); }
 static void install_shutdown_start(psp *p) { dlg_shutdown(p, DLG_INSTALL); }
