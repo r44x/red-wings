@@ -305,6 +305,30 @@ static void line(const alg_cpu *c, uint32_t pc, uint32_t base, FILE *out, const 
     fprintf(out, "  %s %08X (+%06X)  %08X  %s\n", mark, pc, pc - base, inst, text);
 }
 
+/* The user partition's blocks by address (the module, the game's own heaps, the thread stacks
+   from the top down), what is free and the largest free stretch: where a "no memory" comes from. */
+static void report_memory(const psp *p, FILE *out)
+{
+    uint32_t at = p->heap_lo, used = 0, largest = 0;
+    int nblocks = 0;
+    fprintf(out, "\nmemory (user partition 0x%08X-0x%08X):\n", p->heap_lo, p->heap_hi);
+    for (;;) {
+        int next = -1;
+        for (int j = 1; j < K_MAX_OBJS; j++)
+            if (p->obj[j].type == KO_BLOCK && p->obj[j].addr >= at && (next < 0 || p->obj[j].addr < p->obj[next].addr)) next = j;
+        if (next < 0) break;
+        if (p->obj[next].addr - at > largest) largest = p->obj[next].addr - at;
+        fprintf(out, "  %08X-%08X  %7u KiB  %s\n", p->obj[next].addr, p->obj[next].addr + p->obj[next].size,
+                p->obj[next].size >> 10, p->obj[next].name);
+        used += p->obj[next].size;
+        nblocks++;
+        at = p->obj[next].addr + p->obj[next].size;
+    }
+    if (p->heap_hi - at > largest) largest = p->heap_hi - at;
+    fprintf(out, "  %d blocks, %u KiB used, %u KiB free, the largest free stretch %u KiB\n", nblocks, used >> 10,
+            (p->heap_hi - p->heap_lo - used) >> 10, largest >> 10);
+}
+
 void psp_report(const psp *p, psp_run why, FILE *out)
 {
     static const char *const states[] = {"free", "dormant", "ready", "running", "waiting"};
@@ -344,6 +368,7 @@ void psp_report(const psp *p, psp_run why, FILE *out)
         if (th->state == TS_WAITING && th->wait_uid) fprintf(out, " (uid 0x%X)", (unsigned)th->wait_uid);
         fprintf(out, "  pc %08X\n", t == p->cur ? c->pc : th->ctx.pc);
     }
+    report_memory(p, out);
     fprintf(out, "\nregisters (pc %08X, hi %08X, lo %08X, fcr31 %08X):\n", c->pc, c->hi, c->lo, c->fcr31);
     for (int i = 0; i < 32; i++)
         fprintf(out, "  %-4s %08X%s", alg_reg_names[i], c->r[i], i % 4 == 3 ? "\n" : "");
