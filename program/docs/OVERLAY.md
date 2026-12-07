@@ -116,6 +116,7 @@ The code (see `src/ui/` and `src/platform/`):
 | `ui/overlay_draw.c` | the layouts, measured from the Penpot boards: full (850 x 594, scaled with height / 1080) and compact |
 | `ui/ui_canvas.c`, `ui_text.c`, `ui_prompts.c` | the software canvas, the three fonts (`libs/fonts/ui_fonts.h`) and the prompts (`libs/kenney/prompts.h`) |
 | `platform/overlay_host.c` | SDL3: F1 / L3+R3, keys, pads, sticks and mouse to navigation, the device used last, the runtime lists, the default actions, saving the ini |
+| `ui/choice_page.c` | a page of choices over the game (see below) |
 | `platform/overlay_shot.c` | screenshots without a window |
 | `tools/ovtool.c` | `rw-ovtool`: checks and embeds `overlay.json`, writes the manifest's `settings`, and draws the program's icon (`icon <overlay.json> <out.png> [size]`: the header's tile with the initials, for the AppImage) |
 
@@ -142,8 +143,14 @@ The game window applies the bindings itself, each time the overlay closes: `inpu
 
 Built-in rows: `window_mode`, `resolution`, `frame_rate`, `vsync`, `picture_shape`, `master_volume`, `input_device`, `button_prompts`, `open_saves`, `save_stats`, `separator`, `export_saves`, `import_saves`, `reset_recompilation`, `about`, `resume`, `restart`, `back_to_launcher`, `quit`. `"visible_if": null` drops a built-in row's condition. The host applies `window_mode`, `vsync`, `picture_shape` (`video_aspect`: `fit` keeps the game's shape, `fill` stretches it to the window, `win_set_stretch`) and `master_volume` itself; a project's own `apply` hook gets every key too.
 
+## Pages of choices over the game
+
+For the game's own questions (a console's message dialog, a list of save slots), `ui/choice_page.c` draws a page in the overlay's look, made from Penguin Explosion's save-data screen: the header ("<title> / <heading>"), the message, a card per choice and the footer's prompts. Its height follows what it holds (at most the overlay's 594). A `choice_list` gives the heading, the message, up to 32 choices (a title and an optional second line), `numbered` (slot cards with their number tile; without it, plain buttons), `first` (the choice focused) and `back` (what Back and the close button answer; `CHOICE_CLOSED` for none).
+
+The program calls `ovh_page_show(&list)`, then `ovh_page_answer()` each frame: `CHOICE_NONE` while the player chooses, then the choice's index (the page closes itself). `ovh_page_hide()` takes it away unanswered, `ovh_page_shown()` says whether it is up. While it is shown (and the overlay closed) it has the keyboard (arrows, Enter or Space, Esc or Backspace), the pads (D-pad and left stick, South, East) and the mouse, and the game should get no input; F1 and L3+R3 still open the overlay over it. `ovh_present` and `ovh_compose` draw it like the overlay. `ui_text_covers(font, text)` says whether the fonts can draw a text (they have no Japanese), so a program can fall back when they can't. Red Wings' `message_page` (`game/game_window.c`) is the example.
+
 ## Seeing it
 
 - `overlay_demo.bat` (in the project folder) builds `rw-overlay-demo` and opens its magenta window: F1 or L3+R3 opens the overlay with the boards' settings. Make the window small for the compact layout. Its settings and demo saves stay in `overlay-demo/` next to the program, in the build folder.
 - `rw-overlay-demo --bench <frames> [--size WxH]` times frames with V-Sync off: closed, open and still, open and drawn every frame, and closed again. After each phase it prints what the overlay holds in memory.
-- `rw-cli --cli overlay-shot --out shot.png [--size WxH] [--tab saves] [--device playstation] [--players 3 --player 2] [--focus <row>] [--confirm <row>] [--dropdown <row>] [--rebind <row>:<0|1>] [--set key=value]` draws one state as a PNG; `rw-overlay-demo --shot ...` does the same with the boards' settings.
+- `rw-cli --cli overlay-shot --out shot.png [--size WxH] [--tab saves] [--device playstation] [--players 3 --player 2] [--focus <row>] [--confirm <row>] [--dropdown <row>] [--rebind <row>:<0|1>] [--set key=value]` draws one state as a PNG; `rw-overlay-demo --shot ...` does the same with the boards' settings. With `--page-message "<text>"` (`\n` starts a line) and `--page-choices "Yes;No"` (`title|second line` per choice), plus `--page-heading`, `--page-first N` and `--page-numbered 1`, it draws a page of choices instead.

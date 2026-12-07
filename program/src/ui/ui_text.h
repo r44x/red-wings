@@ -40,6 +40,9 @@ float ui_text_fit(canvas *c, const ui_type *t, float x, float top, float max_w, 
 /* Word-wrapped to max_w; returns the number of lines (draws nothing when c is NULL). */
 int ui_text_wrap(canvas *c, const ui_type *t, float x, float top, float max_w, const char *s, ui_color col);
 
+/* Whether the font can draw every character of s (a text in a script it lacks, such as Japanese, can't). */
+bool ui_text_covers(int font, const char *s);
+
 /* Drops the glyph cache (a lot of sizes were used, or before exit). */
 void ui_text_flush(void);
 /* What the glyph cache holds now, in bytes (its table and the rendered glyphs). */

@@ -200,6 +200,20 @@ static float run(canvas *c, const ui_type *t, float x, float baseline, const cha
     return pen - x0;
 }
 
+/* Whether the font has a glyph for every character of s (spaces and line breaks aside). */
+bool ui_text_covers(int font, const char *s)
+{
+    const uif_face *f = &uif_faces[font];
+    while (*s) {
+        uint32_t cp = next_cp(&s);
+        int gi;
+        if (cp <= ' ' || cp == 0xA0) continue;
+        gi = glyph_of(f, cp);
+        if (f->glyphs[gi].cp != cp) return false;
+    }
+    return true;
+}
+
 /* The baseline in a line box: the design tool centres the font's ascent + descent in the line. */
 static float baseline_of(const ui_type *t, float top)
 {

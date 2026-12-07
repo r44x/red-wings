@@ -642,9 +642,12 @@ uint32_t savedata_run(psp *p, uint32_t a)
     case SD_AUTOSAVE: case SD_SAVE: case SD_LISTSAVE:
         r = write_save(&s, has_key(&s), true);
         break;
-    case SD_MAKEDATASECURE: case SD_MAKEDATA:
+    case SD_MAKEDATASECURE: case SD_MAKEDATA: {
+        bool fresh = !fs_is_dir(s.dir);
         r = write_save(&s, s.mode == SD_MAKEDATASECURE, true);
+        if (fresh && r == SD_OK) p->sd_made_vblank = p->vblanks;   /* the first save's notice (hle_misc.c) */
         break;
+    }
     case SD_WRITEDATASECURE: case SD_WRITEDATA:
         r = fs_is_dir(s.dir) ? write_save(&s, s.mode == SD_WRITEDATASECURE, false) : SD_RW_NO_DATA;
         break;

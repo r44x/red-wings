@@ -21,6 +21,8 @@
 #include "platform/sound.h"
 #include "platform/window.h"
 #include "recomp/recomp.h"
+#include "ui/choice_page.h"
+#include "ui/ui_text.h"
 
 #include <SDL3/SDL.h>
 #include <stdio.h>
@@ -155,6 +157,44 @@ static const uint8_t *frame(void)
     return NULL;
 }
 
+/* The PSP's message dialog (machine/hle_misc.c) as a page over the game, in the overlay's look: the
+   game's text, then Yes / No (No first when the game asks so; Back answers No) or OK. A text the
+   overlay's fonts can't draw (the Japanese release's) is confirmed at once, as before there was a
+   page. */
+static void message_page(void)
+{
+    psp *p = G.p;
+    if (p->msg_waiting == 1) {
+        static choice_list cl;
+        memset(&cl, 0, sizeof cl);
+        if (!ui_text_covers(UI_FONT_500, p->msg_text)) {
+            LOGI(SUB_LAUNCHER, "message dialog: its text needs a font the overlay lacks, confirmed at once");
+            psp_msg_answer(p, 1);
+            return;
+        }
+        snprintf(cl.heading, sizeof cl.heading, "Message");
+        snprintf(cl.message, sizeof cl.message, "%s", p->msg_text);
+        if (p->msg_yesno) {
+            cl.count = 2;
+            snprintf(cl.title[0], sizeof cl.title[0], "Yes");
+            snprintf(cl.title[1], sizeof cl.title[1], "No");
+            cl.first = p->msg_default_no ? 1 : 0;
+            cl.back = 1;
+        } else {
+            cl.count = 1;
+            snprintf(cl.title[0], sizeof cl.title[0], "OK");
+            cl.back = 0;
+        }
+        ovh_page_show(&cl);
+        p->msg_waiting = 2;
+    } else if (p->msg_waiting == 2) {
+        int r = ovh_page_answer();
+        if (r != CHOICE_NONE) psp_msg_answer(p, p->msg_yesno && r != 0 ? 2 : 1);
+    } else if (ovh_page_shown()) {
+        ovh_page_hide();   /* the game took its dialog away */
+    }
+}
+
 static uint64_t env_u64(const char *name, uint64_t def)
 {
     const char *v = getenv(name);
@@ -235,6 +275,7 @@ int game_window_run(const game_args *a)
     G.smooth = strcmp(setting("video_smooth"), "0") != 0;
     configure_input();
     psp_set_render_scale(G.p, G.scale);
+    G.p->msg_window = true;   /* the PSP's messages wait for the player (message_page) */
     LOGI(SUB_LAUNCHER, "playing %s at %dx", a->title_id, G.scale);
 
     next = SDL_GetTicksNS();
@@ -256,6 +297,8 @@ int game_window_run(const game_args *a)
             uint64_t t0 = SDL_GetTicksNS(), dt;
             psp_run why;
             uint32_t b = 0;
+            message_page();
+            if (ovh_page_shown()) memset(&pad, 0, sizeof pad);   /* the page has the input, the game none */
             for (int i = 0; i < INPUT_KEYS; i++)
                 if (pad.buttons & (1u << i)) b |= ctrl_bits[i];
             if (b != G.p->buttons)

@@ -176,6 +176,15 @@ struct psp {
     uint32_t dlg_params[8];
     int dlg_updates[8];
     uint32_t dlg_result[8];     /* what common.result gets when the dialog finishes */
+    /* the message dialog (sceUtilityMsgDialog): with a window to show it (msg_window), it waits for
+       the player's answer (psp_msg_answer) instead of being confirmed at once */
+    bool msg_window;
+    int msg_waiting;            /* 0 no, 1 waiting to be shown, 2 shown (the window's state) */
+    char msg_text[512];         /* UTF-8, as the game gave it (or the error's text) */
+    bool msg_yesno, msg_default_no;
+    uint32_t msg_button;        /* buttonPressed when it finishes: 1 Yes / OK, 2 No */
+    uint64_t sd_made_vblank;    /* when the game last made a new save folder (MAKEDATA) */
+    uint64_t msg_skip_until;    /* the first save's notice: the game's message after it is skipped up to here */
 
     /* display */
     uint32_t fb_addr, fb_width, fb_format;
@@ -221,5 +230,8 @@ int psp_render_scale(const psp *p);
 /* The displayed frame at the internal resolution: (480 * scale) x (272 * scale) RGBA. Drawn at that
    resolution when the GE drew it, else the 1x frame scaled up. */
 bool psp_frame_rgba_hd(psp *p, uint8_t *out);
+/* The message dialog's answer from the window (msg_waiting): 1 Yes / OK, 2 No. The dialog finishes
+   at the game's next update. */
+void psp_msg_answer(psp *p, uint32_t button);
 
 #endif

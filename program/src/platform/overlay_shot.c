@@ -1,5 +1,6 @@
 #include "platform/overlay_shot.h"
 
+#include "ui/choice_page.h"
 #include "ui/overlay.h"
 #include "ui/ui_prompts.h"
 
@@ -85,6 +86,66 @@ static int fx_family(void *user, int player)
     return -1;
 }
 
+/* A page of choices as the window shows it: the dim over the game's picture, then the panel. */
+static int page_shot(const overlay *o, const ov_def *def, canvas *c, const char *heading, const char *msg,
+                     const char *choices, int first, bool numbered, float mx, float my)
+{
+    static choice_list cl;
+    static choice_page p;
+    ov_layer l;
+    canvas panel;
+    memset(&cl, 0, sizeof cl);
+    snprintf(cl.heading, sizeof cl.heading, "%s", heading);
+    if (msg) {   /* "\\n" in an argument starts a line */
+        size_t n = 0;
+        for (const char *q = msg; *q && n + 1 < sizeof cl.message; q++) {
+            if (q[0] == '\\' && q[1] == 'n') {
+                cl.message[n++] = '\n';
+                q++;
+            } else {
+                cl.message[n++] = *q;
+            }
+        }
+        cl.message[n] = 0;
+    }
+    for (const char *q = choices ? choices : "OK"; *q && cl.count < CHOICE_MAX;) {
+        const char *end = strchr(q, ';'), *bar;
+        size_t len = end ? (size_t)(end - q) : strlen(q);
+        bar = memchr(q, '|', len);
+        if (bar) {
+            snprintf(cl.title[cl.count], sizeof cl.title[0], "%.*s", (int)(bar - q), q);
+            snprintf(cl.text[cl.count], sizeof cl.text[0], "%.*s", (int)(len - (size_t)(bar - q) - 1), bar + 1);
+        } else {
+            snprintf(cl.title[cl.count], sizeof cl.title[0], "%.*s", (int)len, q);
+        }
+        cl.count++;
+        q += len + (end ? 1 : 0);
+    }
+    cl.numbered = numbered;
+    cl.first = first;
+    cl.back = CHOICE_CLOSED;
+    choice_page_open(&p, &cl);
+    snprintf(p.initials, sizeof p.initials, "%s", def->initials);
+    snprintf(p.game, sizeof p.game, "%s", def->game);
+    snprintf(p.title, sizeof p.title, "%s", def->title);
+    p.family = o->family;
+    p.pad_ok = UIP_PAD_SOUTH;
+    p.pad_back = UIP_PAD_EAST;
+    if (mx >= 0) choice_page_mouse(&p, c->w, c->h, mx, my, true, false, 0);
+    choice_page_layer(&p, c->w, c->h, &l);
+    for (int y = 0; y < c->h; y++)
+        for (int x = 0; x < c->w; x++) canvas_blend(c, x, y, ui_rgba(l.dim_r, l.dim_g, l.dim_b, l.dim_a), 1);
+    if (!canvas_init(&panel, l.w, l.h)) {
+        fprintf(stderr, "out of memory\n");
+        return 1;
+    }
+    canvas_clear(&panel, ui_rgba(0, 0, 0, 0));
+    choice_page_draw(&p, &panel, c->w, c->h);
+    canvas_image(c, panel.px, panel.w, panel.h, (float)l.x, (float)l.y, (float)l.w, (float)l.h, 0, 1);
+    canvas_free(&panel);
+    return 0;
+}
+
 static void usage(void)
 {
     printf("overlay-shot [options] --out <file.png>\n"
@@ -97,7 +158,12 @@ static void usage(void)
            "  --dropdown <row id> opens a dropdown; --rebind <row id>:<0|1> waits for a binding\n"
            "  --set key=value     a setting, as in the ini (repeatable)\n"
            "  --bg RRGGBB         the game's picture behind (default 1a1d24)\n"
-           "  --mouse <x>,<y>     the mouse over that pixel (hover)\n");
+           "  --mouse <x>,<y>     the mouse over that pixel (hover)\n"
+           "a page of choices over the game (ui/choice_page.h) instead of the overlay:\n"
+           "  --page-message <t>  the message (\\n starts a line)\n"
+           "  --page-choices <c>  \"title|second line;title;...\"\n"
+           "  --page-heading <h>  after the title in the header (default Message)\n"
+           "  --page-first N      the choice focused (from 1); --page-numbered 1 numbers the cards\n");
 }
 
 int ovs_run(const char *json, size_t len, const ovs_fixture *fx, int argc, char **argv)
@@ -113,6 +179,9 @@ int ovs_run(const char *json, size_t len, const ovs_fixture *fx, int argc, char 
     ov_host host;
     canvas c;
     SDL_Surface *surf;
+    const char *page_msg = NULL, *page_choices = NULL, *page_heading = "Message";
+    int page_first = 0;
+    bool page_numbered = false;
 
     FX = fx;
     config_init(&cfg);
@@ -130,6 +199,11 @@ int ovs_run(const char *json, size_t len, const ovs_fixture *fx, int argc, char 
         else if (strcmp(a, "--player") == 0) player = atoi(v) - 1;
         else if (strcmp(a, "--players") == 0) config_set(&cfg, "players", v);
         else if (strcmp(a, "--bg") == 0) bg = (unsigned)strtoul(v, NULL, 16);
+        else if (strcmp(a, "--page-message") == 0) page_msg = v;
+        else if (strcmp(a, "--page-choices") == 0) page_choices = v;
+        else if (strcmp(a, "--page-heading") == 0) page_heading = v;
+        else if (strcmp(a, "--page-first") == 0) page_first = atoi(v) - 1;
+        else if (strcmp(a, "--page-numbered") == 0) page_numbered = atoi(v) != 0;
         else if (strcmp(a, "--mouse") == 0) {
             if (sscanf(v, "%f,%f", &mx, &my) != 2) { fprintf(stderr, "--mouse x,y\n"); config_free(&cfg); return 2; }
         }
@@ -180,8 +254,12 @@ int ovs_run(const char *json, size_t len, const ovs_fixture *fx, int argc, char 
     if (confirm || dropdown) overlay_nav(&o, OVN_OK);
     if (!canvas_init(&c, w, h)) { fprintf(stderr, "out of memory\n"); goto done; }
     canvas_clear(&c, ui_hex(bg, 1));
-    overlay_draw(&o, &c);
-    if (mx >= 0) {   /* the hit areas come from a first drawing */
+    if (page_msg || page_choices) {
+        if (page_shot(&o, &def, &c, page_heading, page_msg, page_choices, page_first, page_numbered, mx, my)) goto shot_done;
+    } else {
+        overlay_draw(&o, &c);
+    }
+    if (mx >= 0 && !(page_msg || page_choices)) {   /* the hit areas come from a first drawing */
         overlay_mouse_move(&o, mx, my);
         canvas_clear(&c, ui_hex(bg, 1));
         overlay_draw(&o, &c);
@@ -194,6 +272,7 @@ int ovs_run(const char *json, size_t len, const ovs_fixture *fx, int argc, char 
         fprintf(stderr, "%s: %s\n", out, SDL_GetError());
     }
     SDL_DestroySurface(surf);
+shot_done:
     canvas_free(&c);
 done:
     overlay_free(&o);

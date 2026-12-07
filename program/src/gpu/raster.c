@@ -530,7 +530,7 @@ typedef struct {
     const uint32_t *pal;              /* the palette as 4- and 8-bit indices see it */
     const uint8_t *clut;              /* the loaded CLUT (16- and 32-bit indices) */
     int snap;                         /* queued: which palette copy (-1: none) */
-    int band_n, band_i;               /* drawing only rows (y / 16) % band_n == band_i */
+    int band_n, band_i;               /* drawing only rows (y >> BAND_SHIFT) % band_n == band_i */
     uint64_t npix;                    /* pixels written */
 } ctx;
 
@@ -575,19 +575,34 @@ static uint32_t clut_color(const ctx *x, uint32_t index)
     return from_fmt(rd_u16(c + 2 * i), x->clutfmt);
 }
 
+/* What a specialised triangle loop knows of the state (draw_triangle). With K_HOT the checks it
+   fixes fold away at compile time; k = 0 is the general case, every check made at run time. The same
+   operations in the same order either way, so the pixels are the same. */
+enum {
+    K_HOT = 1,          /* textured, nearest, swizzled, modulated (tfx 0) with the texture's alpha, not
+                           doubled, separate specular, alpha and stencil tests, no depth test, not clear
+                           mode, blending (add), an 8888 target without write masks: most of the
+                           pixels of the field and battle scenes (newgame route, 2026-12-07) */
+    K_PAL8 = 2,         /* with K_HOT: 8-bit palette indices; without, 4-bit */
+    K_BLEND_ALPHA = 4   /* with K_HOT: alpha, 1 - alpha; without, FIX A, FIX B */
+};
+
 /* One texel, (tx, ty) already wrapped or clamped. */
-PIXEL_FN uint32_t texel(const ctx *x, int tx, int ty)
+PIXEL_FN uint32_t texel_k(const ctx *x, int tx, int ty, unsigned k)
 {
-    uint32_t bx = (uint32_t)tx * x->tbpp / 8, stride = x->tstride, off;
+    const bool hot = (k & K_HOT) != 0;
+    const uint32_t tbpp = hot ? ((k & K_PAL8) ? 8u : 4u) : x->tbpp;
+    const int tfmt = hot ? ((k & K_PAL8) ? 5 : 4) : x->tfmt;
+    uint32_t bx = (uint32_t)tx * tbpp / 8, stride = x->tstride, off;
     const uint8_t *p;
-    if (x->tswz) {
+    if (hot || x->tswz) {
         uint32_t blk = ((uint32_t)ty / 8) * (stride / 16) + bx / 16;
         off = blk * 128 + ((uint32_t)ty % 8) * 16 + bx % 16;
     } else {
         off = (uint32_t)ty * stride + bx;
     }
     p = x->tbase + off;
-    switch (x->tfmt) {
+    switch (tfmt) {
     case 0: return c5650(rd_u16(p));
     case 1: return c5551(rd_u16(p));
     case 2: return c4444(rd_u16(p));
@@ -598,6 +613,8 @@ PIXEL_FN uint32_t texel(const ctx *x, int tx, int ty)
     default: return clut_color(x, rd_u32(p));
     }
 }
+
+PIXEL_FN uint32_t texel(const ctx *x, int tx, int ty) { return texel_k(x, tx, ty, 0); }
 
 static int wrap(int t, int n, bool clamp)
 {
@@ -612,11 +629,11 @@ static int ifloor(float f)
     return (float)i > f ? i - 1 : i;
 }
 
-PIXEL_FN uint32_t sample(const ctx *x, float u, float v)
+PIXEL_FN uint32_t sample_k(const ctx *x, float u, float v, unsigned k)
 {
-    if (!x->linear) {
+    if ((k & K_HOT) || !x->linear) {
         int tx = ifloor(u), ty = ifloor(v);
-        return texel(x, wrap(tx, x->tw, x->clamp_u), wrap(ty, x->th, x->clamp_v));
+        return texel_k(x, wrap(tx, x->tw, x->clamp_u), wrap(ty, x->th, x->clamp_v), k);
     }
     {
         float fu = u - 0.5f, fv = v - 0.5f;
@@ -705,18 +722,25 @@ static void stencil_only(const ctx *x, uint8_t *fp, uint32_t dst, int op, int st
     if (x->fbbpp == 4) { fp[2] = (uint8_t)(pix >> 16); fp[3] = (uint8_t)(pix >> 24); }
 }
 
-/* One fragment: colour in (0-255), texture coordinates, depth. */
-PIXEL_FN void fragment_i(ctx *x, int px, int py, const int *in, const int *sp, float u, float v, float z)
+/* One fragment: colour in (0-255), texture coordinates, depth; k as for texel_k. */
+PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, float u, float v, float z, unsigned k)
 {
-    uint8_t *fp = x->fb + ((size_t)py * (size_t)x->fbw + (size_t)px) * (size_t)x->fbbpp;
+    const bool hot = (k & K_HOT) != 0;
+    const bool clear = !hot && x->clear, tex = hot || x->tex, dbl = !hot && x->dbl, tcc = hot || x->tcc;
+    const bool atest = hot || x->atest, ste = hot || x->ste, ztest = !hot && x->ztest;
+    const int tfx = hot ? 0 : x->tfx, fbfmt = hot ? 3 : x->fbfmt, fbbpp = hot ? 4 : x->fbbpp;
+    const bool b_alpha = hot ? (k & K_BLEND_ALPHA) != 0 : x->blend && x->bsrc == 2 && x->bdst == 3 && x->bop == 0;
+    const bool b_fix = hot ? !(k & K_BLEND_ALPHA) : x->blend && x->bsrc == 10 && x->bdst == 10 && x->bop == 0;
+    const bool b_any = !hot && x->blend, masks = !hot && (x->cmask | x->amaskw);
+    uint8_t *fp = x->fb + ((size_t)py * (size_t)x->fbw + (size_t)px) * (size_t)fbbpp;
     uint32_t dst = 0, out;
     int col[4] = {in[0], in[1], in[2], in[3]};
     uint32_t wa = 0;   /* with the stencil test: the alpha written (the new stencil) */
 
-    if (x->clear) {
+    if (clear) {
         uint16_t zv = depth(z);
         uint32_t src = (uint32_t)col[0] | (uint32_t)col[1] << 8 | (uint32_t)col[2] << 16 | (uint32_t)col[3] << 24;
-        out = (x->clear_flags & 3) == 3 ? 0 : from_fmt(x->fbbpp == 4 ? rd_u32(fp) : rd_u16(fp), x->fbfmt);
+        out = (x->clear_flags & 3) == 3 ? 0 : from_fmt(fbbpp == 4 ? rd_u32(fp) : rd_u16(fp), fbfmt);
         if (x->clear_flags & 1) out = (out & 0xFF000000u) | (src & 0xFFFFFFu);
         if (x->clear_flags & 2) out = (out & 0xFFFFFFu) | (src & 0xFF000000u);
         if ((x->clear_flags & 4) && x->zb) {
@@ -726,36 +750,36 @@ PIXEL_FN void fragment_i(ctx *x, int px, int py, const int *in, const int *sp, f
         goto write;
     }
 
-    if (x->tex) {
-        uint32_t t = sample(x, u, v);
+    if (tex) {
+        uint32_t t = sample_k(x, u, v, k);
         int tc[4];
         for (int i = 0; i < 4; i++) tc[i] = (int)(t >> (8 * i) & 0xFF);
-        switch (x->tfx) {
-        case 0: for (int i = 0; i < 3; i++) col[i] = (int)div255((uint32_t)(col[i] * tc[i])); if (x->tcc) col[3] = (int)div255((uint32_t)(col[3] * tc[3])); break;
-        case 1: if (x->tcc) for (int i = 0; i < 3; i++) col[i] = (col[i] * (255 - tc[3]) + tc[i] * tc[3]) / 255;
+        switch (tfx) {
+        case 0: for (int i = 0; i < 3; i++) col[i] = (int)div255((uint32_t)(col[i] * tc[i])); if (tcc) col[3] = (int)div255((uint32_t)(col[3] * tc[3])); break;
+        case 1: if (tcc) for (int i = 0; i < 3; i++) col[i] = (col[i] * (255 - tc[3]) + tc[i] * tc[3]) / 255;
                 else for (int i = 0; i < 3; i++) col[i] = tc[i];
                 break;
         case 2: for (int i = 0; i < 3; i++) col[i] = (col[i] * (255 - tc[i]) + (int)(x->env >> (8 * i) & 0xFF) * tc[i]) / 255;
-                if (x->tcc) col[3] = col[3] * tc[3] / 255;
+                if (tcc) col[3] = col[3] * tc[3] / 255;
                 break;
-        case 3: for (int i = 0; i < 3; i++) col[i] = tc[i]; if (x->tcc) col[3] = tc[3]; break;
-        default: for (int i = 0; i < 3; i++) col[i] = clamp255(col[i] + tc[i]); if (x->tcc) col[3] = col[3] * tc[3] / 255; break;
+        case 3: for (int i = 0; i < 3; i++) col[i] = tc[i]; if (tcc) col[3] = tc[3]; break;
+        default: for (int i = 0; i < 3; i++) col[i] = clamp255(col[i] + tc[i]); if (tcc) col[3] = col[3] * tc[3] / 255; break;
         }
-        if (x->dbl) for (int i = 0; i < 3; i++) col[i] = clamp255(col[i] * 2);
+        if (dbl) for (int i = 0; i < 3; i++) col[i] = clamp255(col[i] * 2);
     }
     if (sp) for (int i = 0; i < 3; i++) col[i] = clamp255(col[i] + sp[i]);   /* separate specular, after the texture */
 
-    if (x->atest && !test(x->afunc, col[3] & x->amask, x->aref & x->amask)) return;
+    if (atest && !test(x->afunc, col[3] & x->amask, x->aref & x->amask)) return;
 
-    if (x->ste) {
+    if (ste) {
         /* the stencil test: the stencil is the target's alpha bits (pspgu.h, sceGuStencilOp), the
            reference and the stored value both masked; a failed test or depth test still applies
            its operation to the stencil, and a passed one writes the stencil as the alpha */
         int st;
-        dst = from_fmt(x->fbbpp == 4 ? rd_u32(fp) : rd_u16(fp), x->fbfmt);
+        dst = from_fmt(fbbpp == 4 ? rd_u32(fp) : rd_u16(fp), fbfmt);
         st = stencil_of(x, dst);
         if (!test(x->sfunc, x->sref & x->smask, st & x->smask)) { stencil_only(x, fp, dst, x->sop[0], st); return; }
-        if (x->ztest && x->zb) {
+        if (ztest && x->zb) {
             uint8_t *zp = x->zb + ((size_t)py * (size_t)x->zbw + (size_t)px) * 2;
             uint16_t zv = depth(z);
             if (!test(x->zfunc, zv, (int)rd_u16(zp))) { stencil_only(x, fp, dst, x->sop[1], st); return; }
@@ -763,27 +787,27 @@ PIXEL_FN void fragment_i(ctx *x, int px, int py, const int *in, const int *sp, f
         }
         wa = stencil_alpha(x, stencil_op(x, x->sop[2], st));
     } else {
-        if (x->ztest && x->zb) {
+        if (ztest && x->zb) {
             uint8_t *zp = x->zb + ((size_t)py * (size_t)x->zbw + (size_t)px) * 2;
             uint16_t zv = depth(z);
             if (!test(x->zfunc, zv, (int)rd_u16(zp))) return;
             if (x->zwrite) { zp[0] = (uint8_t)zv; zp[1] = (uint8_t)(zv >> 8); }
         }
         /* the framebuffer's pixel, read only once the tests passed and only when something uses it */
-        if (x->need_dst) dst = from_fmt(x->fbbpp == 4 ? rd_u32(fp) : rd_u16(fp), x->fbfmt);
+        if (x->need_dst) dst = from_fmt(fbbpp == 4 ? rd_u32(fp) : rd_u16(fp), fbfmt);
     }
     {
         uint32_t src = (uint32_t)col[0] | (uint32_t)col[1] << 8 | (uint32_t)col[2] << 16 | (uint32_t)col[3] << 24;
-        if (x->blend && x->bsrc == 2 && x->bdst == 3 && x->bop == 0) {   /* the usual one: alpha, 1 - alpha, add */
+        if (b_alpha) {   /* the usual one: alpha, 1 - alpha, add */
             int sa = col[3];
             out = (uint32_t)col[3] << 24;
             for (int i = 0; i < 3; i++)
                 out |= div255((uint32_t)(col[i] * sa + (int)(dst >> (8 * i) & 0xFF) * (255 - sa))) << (8 * i);
-        } else if (x->blend && x->bsrc == 10 && x->bdst == 10 && x->bop == 0) {   /* FIX A, FIX B, add */
+        } else if (b_fix) {   /* FIX A, FIX B, add */
             out = (uint32_t)col[3] << 24;
             for (int i = 0; i < 3; i++)
                 out |= (uint32_t)clamp255((int)((uint32_t)(col[i] * (int)(x->bfa >> (8 * i) & 0xFF) + (int)(dst >> (8 * i) & 0xFF) * (int)(x->bfb >> (8 * i) & 0xFF)) / 255u)) << (8 * i);
-        } else if (x->blend) {
+        } else if (b_any) {
             out = (uint32_t)col[3] << 24;
             for (int i = 0; i < 3; i++) {
                 int s = (int)(src >> (8 * i) & 0xFF), d = (int)(dst >> (8 * i) & 0xFF), o;
@@ -802,21 +826,26 @@ PIXEL_FN void fragment_i(ctx *x, int px, int py, const int *in, const int *sp, f
             out = src;
         }
     }
-    if (x->ste) out = (out & 0xFFFFFFu) | wa << 24;
+    if (ste) out = (out & 0xFFFFFFu) | wa << 24;
     /* write masks: a set bit keeps the old value */
-    if (x->cmask | x->amaskw) {
+    if (masks) {
         out = (out & ~x->cmask) | (dst & x->cmask);
         out = (out & 0xFFFFFFu) | (((out >> 24) & ~x->amaskw & 0xFF) | ((dst >> 24) & x->amaskw)) << 24;
     }
 
 write:
     {
-        uint32_t pix = to_fmt(out, x->fbfmt);
+        uint32_t pix = to_fmt(out, fbfmt);
         fp[0] = (uint8_t)pix;
         fp[1] = (uint8_t)(pix >> 8);
-        if (x->fbbpp == 4) { fp[2] = (uint8_t)(pix >> 16); fp[3] = (uint8_t)(pix >> 24); }
+        if (fbbpp == 4) { fp[2] = (uint8_t)(pix >> 16); fp[3] = (uint8_t)(pix >> 24); }
     }
     x->npix++;
+}
+
+PIXEL_FN void fragment_i(ctx *x, int px, int py, const int *in, const int *sp, float u, float v, float z)
+{
+    fragment_k(x, px, py, in, sp, u, v, z, 0);
 }
 
 /* One fragment: colour c (0-255 floats), texture coordinates, depth. */
@@ -937,8 +966,9 @@ static bool top_left(const vtx *a, const vtx *b, bool cw)
     return (dy == 0 && dx > 0) || dy < 0;
 }
 
-static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
+PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, unsigned k)
 {
+    const bool sep = (k & K_HOT) || x->sep;
     float area = edge(v0->x, v0->y, v1->x, v1->y, v2->x, v2->y);
     float minx, maxx, miny, maxy;
     bool cw;
@@ -972,10 +1002,10 @@ static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
         int flat_i[4], flat_si[3];
         for (int i = 0; i < 4; i++) flat_i[i] = clamp255((int)(flat_c[i] + 0.5f));
         for (int i = 0; i < 3; i++) flat_si[i] = clamp255((int)(flat_s[i] + 0.5f));
-        if (x->sep && !same_s) same = false;
-        for (int k = 0; k < 3; k++) {
-            for (int i = 0; i < 4; i++) cw_[k][i] = v[k]->c[i] * iw[k];
-            for (int i = 0; i < 3; i++) sw_[k][i] = v[k]->s[i] * iw[k];
+        if (sep && !same_s) same = false;
+        for (int n = 0; n < 3; n++) {
+            for (int i = 0; i < 4; i++) cw_[n][i] = v[n]->c[i] * iw[n];
+            for (int i = 0; i < 3; i++) sw_[n][i] = v[n]->s[i] * iw[n];
         }
         for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
             float cy = (float)py + 0.5f;
@@ -986,10 +1016,10 @@ static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
             int sx0, sx1;
             for (int e = 0; e < 3; e++) {
                 const vtx *ea = v[(e + 1) % 3], *eb = v[(e + 2) % 3];
-                float d = eb->y - ea->y, k = (eb->x - ea->x) * (cy - ea->y);
+                float d = eb->y - ea->y, kd = (eb->x - ea->x) * (cy - ea->y);
                 float sd = cw ? d : -d, bx;
                 if (sd == 0.0f) continue;
-                bx = ea->x + k / d - 0.5f;   /* the boundary as a pixel index */
+                bx = ea->x + kd / d - 0.5f;   /* the boundary as a pixel index */
                 if (sd > 0) { if (bx < xr) xr = bx; }
                 else if (bx > xl) xl = bx;
             }
@@ -1002,6 +1032,7 @@ static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
                 float w1 = edge(v2->x, v2->y, v0->x, v0->y, cx, cy) * inv_area;
                 float w2 = 1.0f - w0 - w1;
                 float c[4], sc[3], q, iq, u, vv, z;
+                int ci[4], si[3];
                 if (w0 < 0 || w1 < 0 || w2 < 0) continue;
                 if ((w0 == 0 && !tl0) || (w1 == 0 && !tl1) || (w2 == 0 && !tl2)) continue;
                 q = w0 * iw[0] + w1 * iw[1] + w2 * iw[2];
@@ -1011,15 +1042,45 @@ static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
                 vv = (w0 * vw[0] + w1 * vw[1] + w2 * vw[2]) * iq;
                 z = w0 * v0->z + w1 * v1->z + w2 * v2->z;
                 if (same) {
-                    fragment_i(x, px, py, flat_i, x->sep ? flat_si : NULL, u, vv, z);
+                    fragment_k(x, px, py, flat_i, sep ? flat_si : NULL, u, vv, z, k);
                     continue;
                 }
                 for (int i = 0; i < 4; i++) c[i] = (w0 * cw_[0][i] + w1 * cw_[1][i] + w2 * cw_[2][i]) * iq;
-                if (x->sep) for (int i = 0; i < 3; i++) sc[i] = (w0 * sw_[0][i] + w1 * sw_[1][i] + w2 * sw_[2][i]) * iq;
-                fragment(x, px, py, c, x->sep ? sc : NULL, u, vv, z);
+                for (int i = 0; i < 4; i++) ci[i] = clamp255((int)(c[i] + 0.5f));   /* as fragment() */
+                if (sep) {
+                    for (int i = 0; i < 3; i++) sc[i] = (w0 * sw_[0][i] + w1 * sw_[1][i] + w2 * sw_[2][i]) * iq;
+                    for (int i = 0; i < 3; i++) si[i] = clamp255((int)(sc[i] + 0.5f));
+                }
+                fragment_k(x, px, py, ci, sep ? si : NULL, u, vv, z, k);
             }
         }
     }
+}
+
+/* The states most pixels are drawn in get their own loop (K_HOT): 72% of the drawing time on the
+   newgame route went to these triangles; their own loops take about 4% off it, one thread. */
+static bool hot_state(const ctx *x)
+{
+    return x->tex && !x->linear && x->tswz && x->tfx == 0 && x->tcc && !x->dbl && x->sep && x->atest && x->ste &&
+           !x->ztest && !x->clear && x->fbfmt == 3 && x->fbbpp == 4 && !x->cmask && !x->amaskw && x->blend &&
+           x->bop == 0 && ((x->bsrc == 2 && x->bdst == 3) || (x->bsrc == 10 && x->bdst == 10)) &&
+           ((x->tfmt == 5 && x->tbpp == 8) || (x->tfmt == 4 && x->tbpp == 4));
+}
+
+static void tri_pal8_alpha(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT | K_PAL8 | K_BLEND_ALPHA); }
+static void tri_pal8_fix(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT | K_PAL8); }
+static void tri_pal4_alpha(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT | K_BLEND_ALPHA); }
+static void tri_pal4_fix(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT); }
+
+static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
+{
+    if (hot_state(x)) {
+        bool pal8 = x->tfmt == 5, alpha = x->bsrc == 2;
+        if (pal8) (alpha ? tri_pal8_alpha : tri_pal8_fix)(x, v0, v1, v2);
+        else (alpha ? tri_pal4_alpha : tri_pal4_fix)(x, v0, v1, v2);
+        return;
+    }
+    triangle_k(x, v0, v1, v2, 0);
 }
 
 /* POINTS (0x00): one pixel at the vertex, its colour and texel. */
@@ -1207,21 +1268,27 @@ static void up(const ctx *h, const vtx *a, vtx *o)
 /* ---- drawing on several threads ----
 
    A display list's primitives are queued and drawn together by raster_flush on up to
-   RASTER_THREADS threads (the caller's one of them). Each thread draws every queued primitive,
-   in order, but only on its own rows: rows in bands of 8, band b to thread b % n. So every pixel
-   sees its primitives in the order the game sent them, as when one thread draws them all, and the
-   picture is the same bit for bit. A queued primitive keeps a copy of its context and of the
-   palette it reads; the queue is drawn before anything else can see or change what it touches:
-   the end of a list (the CPU runs next), a SIGNAL or FINISH callback, a block transfer, a CLUT
-   load or a texture from memory queued primitives draw into, a new or grown 2x shadow, and a
-   render target overlapping another one queued. A texture read from the very target it draws
-   into is drawn alone, on one thread. */
+   RASTER_THREADS threads (the caller's one of them). The rows are cut in bands of 8; each thread
+   takes the next band not yet taken and draws every queued primitive on that band's rows, in
+   order (skipping those whose rows miss it), then takes another. So every pixel sees its
+   primitives in the order the game sent them, as when one thread draws them all, and the picture
+   is the same bit for bit. Bands are handed out as threads come free: 34 bands at 1x over 12
+   threads, handed out fixed, gave some threads three and others two.
+   A queued primitive keeps a copy of its context and of the palette it reads; the queue is drawn
+   before anything else can see or change what it touches: the end of a list (the CPU runs next;
+   the game's FINISH callback, which a PSP calls once the GE has drawn the list, comes there too, so
+   drawing can't go on while the game runs), a SIGNAL or FINISH callback, a block transfer, a CLUT
+   load or a texture from memory queued primitives draw into, a primitive drawing into VRAM a
+   queued one reads as a texture, a new or grown 2x shadow, and a render target overlapping another
+   one queued. A primitive whose texture coordinates reach the very target it draws into is drawn
+   alone, on one thread (self_end). The depth buffer counts only when it is tested or cleared. */
 
 enum { J_TRI, J_SPRITE, J_LINE, J_POINT };
 
 typedef struct {
     uint8_t kind;
     int cx;               /* its context in the queue */
+    int y0, y1;           /* rows it may draw on (a pixel or more of margin, within the scissor) */
     vtx v[3];
 } job;
 
@@ -1246,6 +1313,8 @@ typedef struct raster_mt {
     uint64_t gen;         /* bumped for each flush the helpers draw */
     int left;             /* helpers still drawing the current flush */
     int bands;            /* bands of the current flush */
+    int next_band;        /* the next band a thread takes (under m) */
+    int maxrow;           /* the last row a queued primitive may draw on */
     bool quit;
     uint64_t npix[RASTER_THREADS];
     ctx *ctxs;
@@ -1257,6 +1326,9 @@ typedef struct raster_mt {
     uint32_t snap_ver;
     target tg[MT_TARGETS];
     int ntg;
+    target rd[MT_TARGETS];   /* VRAM queued primitives read as textures (w unused) */
+    int nrd;
+    int job_from;            /* the first job run_jobs draws */
 } raster_mt;
 
 static void run_jobs(raster_mt *mt, int band_i, int band_n, uint64_t *npix)
@@ -1264,8 +1336,9 @@ static void run_jobs(raster_mt *mt, int band_i, int band_n, uint64_t *npix)
     ctx x;
     int cur = -1;
     memset(&x, 0, sizeof x);
-    for (int i = 0; i < mt->njob; i++) {
+    for (int i = mt->job_from; i < mt->njob; i++) {
         const job *j = &mt->jobs[i];
+        if (band_n > 1 && (j->y1 < band_i << BAND_SHIFT || j->y0 >= (band_i + 1) << BAND_SHIFT)) continue;
         if (j->cx != cur) {
             *npix += x.npix;
             cur = j->cx;
@@ -1288,6 +1361,20 @@ static void run_jobs(raster_mt *mt, int band_i, int band_n, uint64_t *npix)
     *npix += x.npix;
 }
 
+/* Takes bands until none is left (band b is rows b * 8 to b * 8 + 7: with nb bands covering every
+   row drawn, band_owns(y) is (y >> 3) == b). */
+static void draw_bands(raster_mt *mt, int nb, uint64_t *npix)
+{
+    for (;;) {
+        int b;
+        rw_mutex_lock(&mt->m);
+        b = mt->next_band++;
+        rw_mutex_unlock(&mt->m);
+        if (b >= nb) return;
+        run_jobs(mt, b, nb, npix);
+    }
+}
+
 static void mt_worker(void *arg)
 {
     raster_mt *mt = arg;
@@ -1304,7 +1391,7 @@ static void mt_worker(void *arg)
         seen = mt->gen;
         bands = mt->bands;
         rw_mutex_unlock(&mt->m);
-        if (me + 1 < bands) run_jobs(mt, me + 1, bands, &mt->npix[me + 1]);
+        draw_bands(mt, bands, &mt->npix[me + 1]);
         rw_mutex_lock(&mt->m);
         if (--mt->left == 0) rw_cond_signal(&mt->done);
         rw_mutex_unlock(&mt->m);
@@ -1349,35 +1436,52 @@ static raster_mt *mt_get(raster *r)
     return mt->n > 1 ? mt : NULL;
 }
 
-/* Draws what is queued, on bands threads (1: here alone). */
-static void flush_n(raster *r, int bands)
+/* Draws queued jobs from to to: on every thread, or (alone) here only. The queue stays. */
+static void flush_jobs(raster *r, int from, int to, bool alone)
 {
     raster_mt *mt = r->mt;
-    if (!mt || mt->njob == 0) {
-        if (mt) { mt->nctx = mt->nsnap = mt->ntg = 0; }
-        return;
-    }
-    if (bands > mt->n) bands = mt->n;
+    int bands, all = mt->njob;
+    if (from >= to) return;
+    mt->job_from = from;
+    mt->njob = to;
+    bands = alone || mt->n <= 1 ? 1 : (mt->maxrow >> BAND_SHIFT) + 1;
     for (int i = 0; i < RASTER_THREADS; i++) mt->npix[i] = 0;
     if (bands > 1) {
         rw_mutex_lock(&mt->m);
         mt->bands = bands;
+        mt->next_band = 0;
         mt->left = mt->n - 1;
         mt->gen++;
         rw_cond_broadcast(&mt->go);
         rw_mutex_unlock(&mt->m);
+        draw_bands(mt, bands, &mt->npix[0]);
+    } else {
+        run_jobs(mt, 0, 1, &mt->npix[0]);
     }
-    run_jobs(mt, 0, bands, &mt->npix[0]);
     if (bands > 1) {
         rw_mutex_lock(&mt->m);
         while (mt->left > 0) rw_cond_wait(&mt->done, &mt->m);
         rw_mutex_unlock(&mt->m);
     }
     for (int i = 0; i < RASTER_THREADS; i++) r->pixels += mt->npix[i];
-    mt->njob = mt->nctx = mt->nsnap = mt->ntg = 0;
+    mt->job_from = 0;
+    mt->njob = all;
 }
 
-void raster_flush(raster *r) { flush_n(r, r->mt ? r->mt->n : 1); }
+static void queue_clear(raster_mt *mt)
+{
+    mt->njob = mt->nctx = mt->nsnap = mt->ntg = mt->nrd = 0;
+    mt->maxrow = 0;
+}
+
+/* Draws what is queued, on every thread. */
+void raster_flush(raster *r)
+{
+    raster_mt *mt = r->mt;
+    if (!mt) return;
+    flush_jobs(r, 0, mt->njob, false);
+    queue_clear(mt);
+}
 
 static void mt_free(raster *r)
 {
@@ -1409,6 +1513,35 @@ static bool queued_target(const raster *r, uint32_t lo, uint32_t hi)
     return false;
 }
 
+/* Whether queued primitives read [lo, hi) as a texture. */
+static bool queued_read(const raster *r, uint32_t lo, uint32_t hi)
+{
+    const raster_mt *mt = r->mt;
+    if (!mt || mt->njob == 0) return false;
+    for (int i = 0; i < mt->nrd; i++)
+        if (overlaps(lo, hi, &mt->rd[i])) return true;
+    return false;
+}
+
+/* Records texture bytes queued primitives read; false when there's no room. */
+static bool add_read(raster_mt *mt, uint32_t lo, uint32_t hi)
+{
+    for (int i = 0; i < mt->nrd; i++) {
+        target *t = &mt->rd[i];
+        if (lo <= t->hi && t->lo <= hi) {   /* overlapping or touching: one range */
+            if (lo < t->lo) t->lo = lo;
+            if (hi > t->hi) t->hi = hi;
+            return true;
+        }
+    }
+    if (mt->nrd == MT_TARGETS) return false;
+    mt->rd[mt->nrd].lo = lo;
+    mt->rd[mt->nrd].hi = hi;
+    mt->rd[mt->nrd].w = 0;
+    mt->nrd++;
+    return true;
+}
+
 /* Records a render target; false when it overlaps a different queued one (or there's no room). */
 static bool add_target(raster_mt *mt, uint32_t lo, uint32_t hi, uint32_t w)
 {
@@ -1436,6 +1569,9 @@ static void target_of(const raster *r, const ctx *x, bool depth, uint32_t *lo, u
     *hi = base + (uint32_t)(x->sy1 + 1) * *w;
 }
 
+/* Whether the depth buffer is read or written (tested, or cleared): one only set is untouched. */
+static bool uses_z(const ctx *x) { return x->ztest || (x->clear && (x->clear_flags & 4) && x->zb); }
+
 /* The texture's bytes (0, 0 without one). */
 static void texture_of(const raster *r, const ctx *x, uint32_t *lo, uint32_t *hi)
 {
@@ -1447,22 +1583,24 @@ static void texture_of(const raster *r, const ctx *x, uint32_t *lo, uint32_t *hi
 }
 
 /* Before a primitive with context x is queued: draws the queue first when x would see or disturb
-   it. Returns whether x reads the target it draws into (then it is drawn alone). */
+   it (x's texture is a queued target, or x draws into memory a queued primitive reads as a
+   texture). Returns whether x's texture, as large as it is declared, takes in the target x draws
+   into: emit_end then decides from the rows its texture coordinates reach. */
 static bool before_prim(raster *r, const ctx *x)
 {
-    uint32_t tlo, thi, lo, hi, w;
-    bool alone = false;
+    uint32_t tlo, thi, lo, hi, w, zlo = 0, zhi = 0, zw;
+    bool self = false;
     if (!r->mt || r->mt->n <= 1) return false;
     texture_of(r, x, &tlo, &thi);
     target_of(r, x, false, &lo, &hi, &w);
-    if (thi > tlo && tlo < hi && lo < thi) alone = true;
-    if (x->zb) {
-        uint32_t zlo, zhi, zw;
+    if (thi > tlo && tlo < hi && lo < thi) self = true;
+    if (uses_z(x)) {
         target_of(r, x, true, &zlo, &zhi, &zw);
-        if (thi > tlo && tlo < zhi && zlo < thi) alone = true;
+        if (thi > tlo && tlo < zhi && zlo < thi) self = true;
     }
-    if (thi > tlo && queued_target(r, tlo, thi)) raster_flush(r);
-    return alone;
+    if (queued_read(r, lo, hi) || (uses_z(x) && queued_read(r, zlo, zhi))) raster_flush(r);
+    else if (!self && thi > tlo && queued_target(r, tlo, thi)) raster_flush(r);
+    return self;
 }
 
 /* Queues context x (and its shadow h), returning their numbers. */
@@ -1473,7 +1611,7 @@ static void queue_ctx(raster *r, const ctx *x, const ctx *h, int *xi, int *hi)
     bool ok = true;
     target_of(r, x, false, &lo, &top, &w);
     ok = add_target(mt, lo, top, w);
-    if (ok && x->zb) {
+    if (ok && uses_z(x)) {
         target_of(r, x, true, &lo, &top, &w);
         ok = add_target(mt, lo, top, w);
     }
@@ -1481,7 +1619,7 @@ static void queue_ctx(raster *r, const ctx *x, const ctx *h, int *xi, int *hi)
         raster_flush(r);
         target_of(r, x, false, &lo, &top, &w);
         add_target(mt, lo, top, w);
-        if (x->zb) { target_of(r, x, true, &lo, &top, &w); add_target(mt, lo, top, w); }
+        if (uses_z(x)) { target_of(r, x, true, &lo, &top, &w); add_target(mt, lo, top, w); }
     }
     if (mt->nctx + 2 > mt->cctx) {
         int c = mt->cctx ? mt->cctx * 2 : 64;
@@ -1526,6 +1664,11 @@ typedef struct {
     ctx *x, *h;           /* the 1x context and the shadow's (NULL at 1x) */
     bool q;
     int xi, hi;
+    bool self;            /* the texture may take in the target (before_prim) */
+    bool flush_after;     /* its texture couldn't be recorded: draw the queue at the end */
+    int n0;               /* the queue's length before this primitive's jobs */
+    uint32_t tlo, thi;    /* the texture's bytes as declared */
+    float vmin, vmax;     /* with self: the texture rows its jobs reach */
 } emitter;
 
 static void emit_one(emitter *e, int kind, ctx *x, int ci, const vtx *a, const vtx *b, const vtx *c)
@@ -1547,6 +1690,26 @@ static void emit_one(emitter *e, int kind, ctx *x, int ci, const vtx *a, const v
         j->v[0] = *a;
         if (b) j->v[1] = *b;
         if (c) j->v[2] = *c;
+        if (e->self && x == e->x) {
+            e->vmin = fminf(e->vmin, a->v);
+            e->vmax = fmaxf(e->vmax, a->v);
+            if (b) { e->vmin = fminf(e->vmin, b->v); e->vmax = fmaxf(e->vmax, b->v); }
+            if (c) { e->vmin = fminf(e->vmin, c->v); e->vmax = fmaxf(e->vmax, c->v); }
+            if (a->v != a->v || (b && b->v != b->v) || (c && c->v != c->v)) e->vmin = -1e30f;   /* NaN: every row */
+        }
+        {
+            float lo = a->y, hi = a->y;
+            if (b) { lo = fminf(lo, b->y); hi = fmaxf(hi, b->y); }
+            if (c) { lo = fminf(lo, c->y); hi = fmaxf(hi, c->y); }
+            j->y0 = x->sy0;
+            j->y1 = x->sy1;
+            if (lo >= -65536.0f && hi <= 65536.0f) {   /* (not NaN) */
+                int y0 = (int)floorf(lo) - 1, y1 = (int)ceilf(hi) + 1;
+                if (y0 > j->y0) j->y0 = y0;
+                if (y1 < j->y1) j->y1 = y1;
+            }
+            if (j->y1 > mt->maxrow) mt->maxrow = j->y1;
+        }
         return;
     }
     switch (kind) {
@@ -1570,22 +1733,73 @@ static void emit(emitter *e, int kind, const vtx *a, const vtx *b, const vtx *c)
     }
 }
 
-static void emit_begin(emitter *e, raster *r, ctx *x, ctx *h, bool alone)
+static void emit_begin(emitter *e, raster *r, ctx *x, ctx *h, bool self)
 {
     e->r = r;
     e->x = x;
     e->h = h;
     e->xi = e->hi = -1;
     e->q = mt_get(r) != NULL;
-    if (e->q) queue_ctx(r, x, h, &e->xi, &e->hi);
-    (void)alone;
+    e->self = self;
+    e->flush_after = false;
+    e->vmin = 1e30f;
+    e->vmax = -1e30f;
+    texture_of(r, x, &e->tlo, &e->thi);
+    if (!e->q) return;
+    queue_ctx(r, x, h, &e->xi, &e->hi);
+    e->n0 = r->mt->njob;
+    /* a texture in VRAM: a primitive drawing there later waits until this one is drawn */
+    if (!self && e->thi > e->tlo && (e->tlo >> 24) == (PSP_VRAM_BASE >> 24) && !add_read(r->mt, e->tlo, e->thi))
+        e->flush_after = true;
 }
 
-static void emit_end(emitter *e, bool alone)
+/* A primitive whose declared texture takes in its own target (the battle intro draws the whole
+   framebuffer, a 512 x 512 texture at 0x04088000, shrunk into a 256 x 256 target at 0x04154000
+   inside it): the rows its texture coordinates reach decide. Reading none of what is queued, it
+   stays queued (its reads recorded); reading a queued target, what was queued before it is drawn
+   first; reading its own target, it is then drawn alone, on one thread. */
+static void self_end(emitter *e)
 {
+    raster *r = e->r;
+    raster_mt *mt = r->mt;
+    const ctx *x = e->x;
+    uint32_t rlo, rhi, lo, hi, w;
+    int r0 = 0, r1 = x->th - 1;
+    bool own, hit = false;
+    if (mt->njob <= e->n0) return;
+    if (e->vmin <= e->vmax && (x->clamp_v || (e->vmin >= 0.0f && e->vmax <= (float)x->th))) {
+        int a = (int)floorf(e->vmin) - 1, b = (int)ceilf(e->vmax) + 1;   /* a texel of margin (bilinear) */
+        if (a > r0) r0 = a;
+        if (b < r1) r1 = b;
+    }
+    if (x->tswz) { r0 &= ~7; r1 |= 7; }   /* swizzled: 8 rows to a block */
+    rlo = e->tlo + (uint32_t)r0 * x->tstride;
+    rhi = e->tlo + (uint32_t)(r1 + 1) * x->tstride;
+    if (rhi > e->thi) rhi = e->thi;
+    target_of(r, x, false, &lo, &hi, &w);
+    own = rlo < hi && lo < rhi;
+    if (uses_z(x)) {
+        target_of(r, x, true, &lo, &hi, &w);
+        if (rlo < hi && lo < rhi) own = true;
+    }
+    for (int i = 0; i < mt->ntg; i++)
+        if (overlaps(rlo, rhi, &mt->tg[i])) hit = true;
+    if (own || hit) {
+        flush_jobs(r, 0, e->n0, false);
+        flush_jobs(r, e->n0, mt->njob, own);
+        queue_clear(mt);
+    } else if (!add_read(mt, rlo, rhi)) {
+        raster_flush(r);
+    }
+}
+
+static void emit_end(emitter *e, bool self)
+{
+    (void)self;
     if (e->q) {
-        if (alone) flush_n(e->r, 1);
-        else if (e->r->mt->njob >= MT_MAX_JOBS) raster_flush(e->r);
+        if (e->self) self_end(e);
+        else if (e->flush_after) raster_flush(e->r);
+        if (e->r->mt->njob >= MT_MAX_JOBS) raster_flush(e->r);
         return;
     }
     e->r->pixels += e->x->npix + (e->h ? e->h->npix : 0);
@@ -1653,12 +1867,12 @@ static void prim(raster *r, uint32_t arg)
 
     if (ok) {
         int tw = x.tex ? x.tw : 1, th = x.tex ? x.th : 1;
-        bool alone = before_prim(r, &x);
+        bool self = before_prim(r, &x);
         ctx hx, *h = setup_hd(r, &x, &hx) ? &hx : NULL;
         emitter em;
         vtx first;
         memset(&first, 0, sizeof first);
-        emit_begin(&em, r, &x, h, alone);
+        emit_begin(&em, r, &x, h, self);
         for (int i = 0; i < count; i++) {
             uint32_t k = isz == 0 ? (uint32_t)i : isz == 1 ? ib[i] : isz == 2 ? rd_u16(ib + 2 * i) : rd_u32(ib + 4 * i);
             vtx cur;
@@ -1697,7 +1911,7 @@ static void prim(raster *r, uint32_t arg)
                 break;
             }
         }
-        emit_end(&em, alone);
+        emit_end(&em, self);
     }
     if (isz) r->iaddr += (uint32_t)(count * isz);
     else r->vaddr += vbytes;
@@ -1832,10 +2046,10 @@ static void patch(raster *r, uint32_t arg, bool spline)
         raster_warn(r, W_POINTS_LINES, "curved surfaces drawn as lines or points (drawn as nothing yet)");
     } else if (setup(r, &x, &ft)) {
         int tw = x.tex ? x.tw : 1, th = x.tex ? x.th : 1, su = 0, sv = 0;
-        bool alone = before_prim(r, &x);
+        bool self = before_prim(r, &x);
         ctx hx, *h = setup_hd(r, &x, &hx) ? &hx : NULL;
         emitter em;
-        emit_begin(&em, r, &x, h, alone);
+        emit_begin(&em, r, &x, h, self);
         if (p->trace_hle)
             LOGD(SUB_MACHINE, "GE patch tex %d fmt %d %dx%d at 0x%06X tfx %d tcc %d blend %d 0x%03X fix %06X %06X atest %d ztest %d uv scale %.3f %.3f off %.3f %.3f colour0 %.0f %.0f %.0f %.0f",
                  x.tex, x.tfmt, x.tw, x.th, r->reg[0xA0] & 0xFFFFFF, x.tfx, x.tcc, x.blend, r->reg[0xDF] & 0xFFF, r->reg[0xE0], r->reg[0xE1],
@@ -1881,7 +2095,7 @@ static void patch(raster *r, uint32_t arg, bool spline)
                 }
             }
         }
-        emit_end(&em, alone);
+        emit_end(&em, self);
         free(au);
         free(av);
         free(row[0]);

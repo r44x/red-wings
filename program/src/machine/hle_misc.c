@@ -291,6 +291,10 @@ static void dlg_finish(psp *p, int d);
 
 static void dlg_update(psp *p, int d)
 {
+    if (d == DLG_MSG && p->msg_waiting) {   /* shown in the window: it waits for the player */
+        hle_ret(p, 0);
+        return;
+    }
     if (p->dlg_status[d] == 2 && ++p->dlg_updates[d] >= 2) {
         p->dlg_status[d] = 3;
         dlg_finish(p, d);
@@ -323,18 +327,50 @@ static void savedata_update(psp *p) { dlg_update(p, DLG_SAVEDATA); }
 static void savedata_shutdown_start(psp *p) { dlg_shutdown(p, DLG_SAVEDATA); }
 
 /* SceUtilityMsgDialogParams (pspsdk psputility_msgdialog.h): the common header (size 0x30, its
-   result at 0x1C), then mode 0x34, errorValue 0x38, message 0x3C (512 bytes), options 0x23C,
-   buttonPressed 0x240. The dialog isn't drawn yet: its text goes to the log and it is answered
-   as if the player confirmed it (Yes / OK). */
+   result at 0x1C), then mode 0x34 (0 an error code, 1 a text), errorValue 0x38, message 0x3C (512
+   bytes), options 0x23C (0x10 Yes / No buttons, 0x100 No focused first), buttonPressed 0x240 (1 Yes or
+   OK, 2 No).
+   Headless (no window), every dialog is answered at once as the player confirming it (Yes / OK), so
+   the routes run the same every time. With the game window (msg_window) it waits until the window
+   shows it and the player answers (psp_msg_answer).
+   One pair is skipped even then: the first save on a new Memory Stick, where the game itself shows
+   "error 0x80110327" and "Save data failed to load" right after making its system data, as on a PSP
+   (DESIGN.md, "Known gaps"); the save then works, so the notice only alarms. Skipped: an error
+   dialog of 0x80110327 within 15 seconds of the game making a new save folder, and the one message
+   without Yes / No that follows it within 5 seconds. */
 static void msg_dialog_init_start(psp *p)
 {
-    uint32_t a = ARG(0), size = psp_r32(p, a), mode = psp_r32(p, a + 0x34);
-    char text[512];
-    if (mode == 0) snprintf(text, sizeof text, "error 0x%08X", psp_r32(p, a + 0x38));
-    else psp_str(p, a + 0x3C, text, sizeof text);
-    LOGI(SUB_MACHINE, "message dialog (options 0x%X): %s", size >= 0x240 ? psp_r32(p, a + 0x23C) : 0u, text);
+    uint32_t a = ARG(0), size = psp_r32(p, a), mode = psp_r32(p, a + 0x34), err = psp_r32(p, a + 0x38);
+    uint32_t opts = size >= 0x240 ? psp_r32(p, a + 0x23C) : 0;
+    bool skip_next = p->msg_skip_until && p->vblanks < p->msg_skip_until;
+    if (mode == 0) snprintf(p->msg_text, sizeof p->msg_text, "An error has occurred.\n(error 0x%08X)", err);
+    else psp_str(p, a + 0x3C, p->msg_text, sizeof p->msg_text);
+    p->msg_yesno = mode != 0 && (opts & 0x10);
+    p->msg_default_no = p->msg_yesno && (opts & 0x100);
+    p->msg_button = 1;
+    p->msg_skip_until = 0;
+    if (mode == 0) LOGI(SUB_MACHINE, "message dialog: error 0x%08X", err);
+    else LOGI(SUB_MACHINE, "message dialog (options 0x%X): %s", opts, p->msg_text);
+    if (p->msg_window) {
+        if (mode == 0 && err == 0x80110327u && p->sd_made_vblank && p->vblanks - p->sd_made_vblank < 900) {
+            LOGI(SUB_MACHINE, "message dialog: the first save's notice, not shown (the save goes on)");
+            p->msg_skip_until = p->vblanks + 300;
+        } else if (skip_next && !p->msg_yesno) {
+            LOGI(SUB_MACHINE, "message dialog: the game's message after the first save's notice, not shown");
+        } else {
+            p->msg_waiting = 1;
+        }
+    }
     dlg_start(p, DLG_MSG);
     hle_ret(p, 0);
+}
+
+void psp_msg_answer(psp *p, uint32_t button)
+{
+    if (!p->msg_waiting) return;
+    p->msg_button = button;
+    p->msg_waiting = 0;
+    LOGI(SUB_MACHINE, "message dialog: answered %s", button == 2 ? "No" : p->msg_yesno ? "Yes" : "OK");
 }
 
 static void dlg_finish(psp *p, int d)
@@ -342,13 +378,18 @@ static void dlg_finish(psp *p, int d)
     uint32_t a = p->dlg_params[d], size = psp_r32(p, a);
     psp_w32(p, a + 0x1C, p->dlg_result[d]);                   /* common.result */
     p->dlg_result[d] = 0;
-    if (d == DLG_MSG && size >= 0x244) psp_w32(p, a + 0x240, 1);   /* buttonPressed: Yes / OK */
+    if (d == DLG_MSG && size >= 0x244) psp_w32(p, a + 0x240, p->msg_button);   /* buttonPressed */
 }
 
 static void msg_dialog_get_status(psp *p) { dlg_get_status(p, DLG_MSG); }
 static void msg_dialog_update(psp *p) { dlg_update(p, DLG_MSG); }
 static void msg_dialog_shutdown_start(psp *p) { dlg_shutdown(p, DLG_MSG); }
-static void msg_dialog_abort(psp *p) { if (p->dlg_status[DLG_MSG] == 2) p->dlg_status[DLG_MSG] = 3; hle_ret(p, 0); }
+static void msg_dialog_abort(psp *p)
+{
+    if (p->dlg_status[DLG_MSG] == 2) p->dlg_status[DLG_MSG] = 3;
+    p->msg_waiting = 0;   /* the window takes its page away */
+    hle_ret(p, 0);
+}
 
 static void not_yet(psp *p, const char *what) { psp_stop(p, "%s(0x%08X) isn't written yet", what, ARG(0)); }
 static void osk_init_start(psp *p) { not_yet(p, "sceUtilityOskInitStart"); }

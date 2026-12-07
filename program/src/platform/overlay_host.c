@@ -6,6 +6,7 @@
 #include "core/zip.h"
 #include "platform/sound.h"
 #include "platform/window.h"
+#include "ui/choice_page.h"
 #include "ui/ui_prompts.h"
 #include "ui/ui_text.h"
 
@@ -48,6 +49,12 @@ static struct {
     char dlg_path[RW_PATH_MAX];
     bool text_on;              /* SDL's text input is on (a text row is typed into) */
     int raw_family;            /* the family of the controller used last (UIP_FAMILY_*), before the project's choice */
+    /* a page of choices over the game (ovh_page_show), with its own part of the window */
+    choice_page page;
+    bool page_on;
+    int page_answer;
+    canvas page_layer;
+    bool page_valid;
 } H;
 
 /* ---- devices ------------------------------------------------------------------------------- */
@@ -391,6 +398,7 @@ void ovh_shutdown(void)
     ov_def_free(&H.def);
     config_free(&H.ini);
     canvas_free(&H.layer);
+    canvas_free(&H.page_layer);
     if (H.mutex) SDL_DestroyMutex(H.mutex);
     H.ready = false;
 }
@@ -459,9 +467,27 @@ static const char *mouse_button_name(int b)
     }
 }
 
+/* The page is answered with the overlay's own navigation: up / left and down / right move, OK
+   chooses, Back answers what the page says Back means. */
+static void page_nav(int n)
+{
+    int in = n == OVN_UP || n == OVN_LEFT ? CHOICE_UP : n == OVN_DOWN || n == OVN_RIGHT ? CHOICE_DOWN
+           : n == OVN_OK ? CHOICE_OK : n == OVN_BACK ? CHOICE_BACK : -1, r;
+    if (in < 0 || H.page_answer != CHOICE_NONE) return;
+    r = choice_page_input(&H.page, in);
+    if (r != CHOICE_NONE) H.page_answer = r;
+}
+
+/* the page takes the input while it is shown and the overlay isn't open over it */
+static bool page_has_input(void)
+{
+    return H.page_on && !H.ov.open;
+}
+
 static void nav(int n)
 {
-    overlay_nav(&H.ov, n);
+    if (page_has_input()) page_nav(n);
+    else overlay_nav(&H.ov, n);
 }
 
 /* A direction held on the D-pad or a stick: once now, then repeated from ovh_tick. */
@@ -483,7 +509,22 @@ static bool key_down(const SDL_KeyboardEvent *k)
     overlay *o = &H.ov;
     if (!o->open) {
         if (k->scancode == SDL_SCANCODE_F1 && !k->repeat) { ovh_open(); return true; }
-        return false;
+        if (!H.page_on) return false;
+        overlay_input_device(o, true, 0);
+        switch (k->scancode) {
+        case SDL_SCANCODE_UP: nav(OVN_UP); break;
+        case SDL_SCANCODE_DOWN: nav(OVN_DOWN); break;
+        case SDL_SCANCODE_LEFT: nav(OVN_LEFT); break;
+        case SDL_SCANCODE_RIGHT: nav(OVN_RIGHT); break;
+        case SDL_SCANCODE_RETURN: case SDL_SCANCODE_KP_ENTER: case SDL_SCANCODE_SPACE:
+            if (!k->repeat) nav(OVN_OK);
+            break;
+        case SDL_SCANCODE_ESCAPE: case SDL_SCANCODE_BACKSPACE:
+            if (!k->repeat) nav(OVN_BACK);
+            break;
+        default: break;
+        }
+        return true;   /* the game gets nothing while it waits on the page */
     }
     overlay_input_device(o, true, 0);
     if (overlay_editing(o)) {
@@ -531,7 +572,24 @@ static bool pad_button(const SDL_GamepadButtonEvent *b)
             (b->button == SDL_GAMEPAD_BUTTON_LEFT_STICK || b->button == SDL_GAMEPAD_BUTTON_RIGHT_STICK);
     if (!o->open) {
         if (combo) { ovh_open(); overlay_input_device(o, false, shown_family(b->which)); return true; }
-        return false;
+        if (!H.page_on) return false;
+        if (!b->down) {
+            int n = b->button == SDL_GAMEPAD_BUTTON_DPAD_UP ? OVN_UP : b->button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ? OVN_DOWN
+                  : b->button == SDL_GAMEPAD_BUTTON_DPAD_LEFT ? OVN_LEFT : b->button == SDL_GAMEPAD_BUTTON_DPAD_RIGHT ? OVN_RIGHT : -1;
+            if (n >= 0 && n == H.held_nav) H.held_nav = -1;
+            return false;
+        }
+        overlay_input_device(o, false, shown_family(b->which));
+        switch (b->button) {
+        case SDL_GAMEPAD_BUTTON_DPAD_UP: hold(OVN_UP); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_DOWN: hold(OVN_DOWN); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_LEFT: hold(OVN_LEFT); break;
+        case SDL_GAMEPAD_BUTTON_DPAD_RIGHT: hold(OVN_RIGHT); break;
+        case SDL_GAMEPAD_BUTTON_SOUTH: nav(OVN_OK); break;
+        case SDL_GAMEPAD_BUTTON_EAST: nav(OVN_BACK); break;
+        default: break;
+        }
+        return true;
     }
     if (!b->down) {
         int n = b->button == SDL_GAMEPAD_BUTTON_DPAD_UP ? OVN_UP : b->button == SDL_GAMEPAD_BUTTON_DPAD_DOWN ? OVN_DOWN
@@ -569,8 +627,8 @@ static bool pad_axis(const SDL_GamepadAxisEvent *a)
 {
     overlay *o = &H.ov;
     int v = a->value;
-    if (!o->open) return false;
-    if (overlay_capturing(o) == 2) {
+    if (!o->open && !H.page_on) return false;
+    if (o->open && overlay_capturing(o) == 2) {
         static const char *const names[][2] = {
             {"stick_l_left", "stick_l_right"}, {"stick_l_up", "stick_l_down"},
             {"stick_r_left", "stick_r_right"}, {"stick_r_up", "stick_r_down"}};
@@ -580,7 +638,7 @@ static bool pad_axis(const SDL_GamepadAxisEvent *a)
             overlay_capture(o, names[a->axis][v > 0]);
         return true;
     }
-    if (overlay_capturing(o)) return true;
+    if (o->open && overlay_capturing(o)) return true;
     if (a->axis == SDL_GAMEPAD_AXIS_LEFTX || a->axis == SDL_GAMEPAD_AXIS_LEFTY) {
         bool x = a->axis == SDL_GAMEPAD_AXIS_LEFTX;
         int dir = v > STICK_ON ? (x ? OVN_RIGHT : OVN_DOWN) : v < -STICK_ON ? (x ? OVN_LEFT : OVN_UP) : -1;
@@ -632,6 +690,13 @@ bool ovh_event(void *sdl_event)
         return pad_axis(&e->gaxis);
     case SDL_EVENT_MOUSE_MOTION: {
         float d = pixel_density();
+        if (page_has_input()) {
+            int pw = 0, ph = 0, r;
+            win_pixel_size(&pw, &ph);
+            r = choice_page_mouse(&H.page, pw, ph, e->motion.x * d, e->motion.y * d, true, false, 0);
+            if (r != CHOICE_NONE && H.page_answer == CHOICE_NONE) H.page_answer = r;
+            return true;
+        }
         if (!o->open) return false;
         /* the mouse brings back the keyboard's prompts once it really moves */
         H.mouse_dist += SDL_fabsf(e->motion.xrel) + SDL_fabsf(e->motion.yrel);
@@ -642,6 +707,15 @@ bool ovh_event(void *sdl_event)
     case SDL_EVENT_MOUSE_BUTTON_DOWN:
     case SDL_EVENT_MOUSE_BUTTON_UP: {
         float d = pixel_density();
+        if (page_has_input()) {
+            int pw = 0, ph = 0, r;
+            overlay_input_device(o, true, 0);
+            if (e->button.button != SDL_BUTTON_LEFT || !e->button.down) return true;
+            win_pixel_size(&pw, &ph);
+            r = choice_page_mouse(&H.page, pw, ph, e->button.x * d, e->button.y * d, false, true, 0);
+            if (r != CHOICE_NONE && H.page_answer == CHOICE_NONE) H.page_answer = r;
+            return true;
+        }
         if (!o->open) return false;
         overlay_input_device(o, true, 0);
         if (overlay_capturing(o)) {
@@ -653,12 +727,21 @@ bool ovh_event(void *sdl_event)
         return true;
     }
     case SDL_EVENT_MOUSE_WHEEL:
+        if (page_has_input()) {
+            int pw = 0, ph = 0;
+            float mx = 0, my = 0, d = pixel_density();
+            win_pixel_size(&pw, &ph);
+            SDL_GetMouseState(&mx, &my);
+            choice_page_mouse(&H.page, pw, ph, mx * d, my * d, false, false, e->wheel.y);
+            return true;
+        }
         if (!o->open) return false;
         overlay_mouse_wheel(o, e->wheel.y);
         return true;
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:
     case SDL_EVENT_WINDOW_EXPOSED:
         o->dirty = true;
+        H.page.dirty = true;
         return false;
     default:
         return false;
@@ -790,7 +873,7 @@ void ovh_tick(void)
     if (!H.ready) return;
     now = SDL_GetTicks();
     overlay_tick(&H.ov, now);
-    if (H.ov.open && H.held_nav >= 0 && now >= H.next_repeat && !overlay_capturing(&H.ov)) {
+    if ((H.ov.open || H.page_on) && H.held_nav >= 0 && now >= H.next_repeat && !(H.ov.open && overlay_capturing(&H.ov))) {
         nav(H.held_nav);
         H.next_repeat = now + REPEAT_RATE;
     }
@@ -844,13 +927,85 @@ bool ovh_compose(int pw, int ph, ovh_layer *out)
         out->dim_a = at.dim_a;
         return true;
     }
+    if (H.page_on && pw > 0 && ph > 0) {
+        ov_layer at;
+        int pad_family = H.ov.family == UIP_FAMILY_KEYBOARD ? UIP_FAMILY_KEYBOARD : H.ov.family;
+        if (H.page.family != pad_family) {
+            H.page.family = pad_family;
+            H.page.dirty = true;
+        }
+        choice_page_layer(&H.page, pw, ph, &at);
+        if (at.w != H.page_layer.w || at.h != H.page_layer.h || !H.page_layer.px) {
+            if (!canvas_resize(&H.page_layer, at.w, at.h)) return false;
+            H.page_valid = false;
+        }
+        if (H.page.dirty || !H.page_valid) {
+            canvas_clear(&H.page_layer, ui_rgba(0, 0, 0, 0));
+            choice_page_draw(&H.page, &H.page_layer, pw, ph);
+            H.page_valid = true;
+            out->changed = true;
+        }
+        /* the overlay's layer (closed now) gives way to the page's: upload it again */
+        if (H.layer.px) out->changed = true;
+        out->layer = H.page_layer.px;
+        out->x = at.x;
+        out->y = at.y;
+        out->w = at.w;
+        out->h = at.h;
+        out->dim_r = at.dim_r;
+        out->dim_g = at.dim_g;
+        out->dim_b = at.dim_b;
+        out->dim_a = at.dim_a;
+    }
     if (H.layer.px) {
         /* closed: nothing of the overlay is kept while the game runs (the game may save meanwhile) */
         H.stats_valid = false;
         canvas_free(&H.layer);
         H.layer_valid = false;
-        ui_text_flush();
-        uip_flush();
+        if (!H.page_on) {
+            ui_text_flush();
+            uip_flush();
+        }
     }
-    return false;
+    return H.page_on && out->layer;
+}
+
+/* ---- a page of choices ------------------------------------------------------------------------ */
+
+void ovh_page_show(const choice_list *c)
+{
+    if (!H.ready) return;
+    choice_page_open(&H.page, c);
+    snprintf(H.page.initials, sizeof H.page.initials, "%s", H.def.initials);
+    snprintf(H.page.game, sizeof H.page.game, "%s", H.def.game);
+    snprintf(H.page.title, sizeof H.page.title, "%s", H.def.title);
+    H.page.family = H.ov.family;
+    H.page.pad_ok = UIP_PAD_SOUTH;   /* the overlay's own buttons */
+    H.page.pad_back = UIP_PAD_EAST;
+    H.page_on = true;
+    H.page_answer = CHOICE_NONE;
+    H.page_valid = false;
+    H.held_nav = H.stick_nav = -1;
+}
+
+bool ovh_page_shown(void)
+{
+    return H.ready && H.page_on;
+}
+
+void ovh_page_hide(void)
+{
+    H.page_on = false;
+    H.page_answer = CHOICE_NONE;
+    H.held_nav = H.stick_nav = -1;
+    canvas_free(&H.page_layer);
+    H.page_valid = false;
+}
+
+int ovh_page_answer(void)
+{
+    int r = H.page_answer;
+    if (!H.page_on || r == CHOICE_NONE) return CHOICE_NONE;
+    ovh_page_hide();
+    return r;
 }

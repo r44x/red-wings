@@ -50,6 +50,7 @@ rw --cli prepare [id]           recompile a version (all found ones without an i
 rw --cli prepare --setup --game=<dump> --eboot=<file>   RecompLauncher's setup step (DESIGN.md, "RecompLauncher"):
                                 checks both, copies them to <games>/<id>/, recompiles, writes <data>/prepared.txt last
 rw --cli launcher-shot / overlay-shot --out x.png ...   the launcher or the F1 overlay as a PNG
+                                (overlay-shot --page-message "<text>" --page-choices "Yes;No": a message page)
 rw --play <id> [--from-launcher]   the game window (RW_GAME_SHOT=<bmp> + RW_GAME_SHOT_AT=<vblank>: save the
                                 window and quit; RW_GAME_QUIT_AT=<vblank>; --trace=input logs the buttons)
 python program/scripts/deep_test.py [--exe-dir <build>] [--only ids] [--scenarios names] [--accept] [--interp]

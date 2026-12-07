@@ -14,6 +14,7 @@
 #ifndef RW_PLATFORM_OVERLAY_HOST_H
 #define RW_PLATFORM_OVERLAY_HOST_H
 
+#include "ui/choice_page.h"
 #include "ui/overlay.h"
 
 #include <stdbool.h>
@@ -70,7 +71,8 @@ void ovh_present(const uint8_t *game_rgba, int w, int h, bool smooth);
 /* The same for a program that draws its frames itself (OpenGL ...): the overlay over a window of
    pw x ph pixels as a dim over the whole window, then an RGBA layer (straight alpha) at x, y, shown
    1:1. changed says the layer's pixels are new since the last call (upload them again). Returns
-   false, with nothing to draw, while the overlay is closed: its layer and caches are freed then. */
+   false, with nothing to draw, while neither the overlay nor a page (ovh_page_show) is shown: the
+   overlay's layer and caches are freed then. */
 typedef struct {
     const uint8_t *layer;
     int x, y, w, h;
@@ -79,6 +81,18 @@ typedef struct {
 } ovh_layer;
 bool ovh_compose(int pw, int ph, ovh_layer *out);
 
+/* A page of choices over the game (ui/choice_page.h): a system message with its buttons, a list of
+   save slots ... in the overlay's look, with the game's name and title in its header. It stays until
+   answered; the overlay (F1, L3+R3) still opens over it. While it is shown the keyboard, controllers
+   (D-pad or left stick, A chooses, B goes back) and mouse go to it, and ovh_compose / ovh_present draw
+   it: the program gives the game no input meanwhile. */
+void ovh_page_show(const choice_list *c);
+bool ovh_page_shown(void);
+/* The answer once given (a choice, or CHOICE_CLOSED), which also takes the page away; CHOICE_NONE
+   while it waits (or with no page). */
+int ovh_page_answer(void);
+/* Takes the page away unanswered (the game withdrew its question). */
+void ovh_page_hide(void);
 int ovh_request(void);          /* OVH_QUIT once the player chose Quit (or Restart, after relaunching) */
 overlay *ovh_overlay(void);
 /* What the overlay holds in memory now, in bytes: its layer, the text and prompt caches, its state. */

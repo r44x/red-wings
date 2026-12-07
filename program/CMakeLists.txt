@@ -112,6 +112,7 @@ add_library(rw_ui STATIC
   src/ui/overlay_def.c
   src/ui/overlay.c
   src/ui/overlay_draw.c
+  src/ui/choice_page.c
 )
 target_include_directories(rw_ui PUBLIC src PRIVATE ${RW_LIBS_DIR})   # fonts/ui_fonts.h, kenney/prompts.h
 target_link_libraries(rw_ui PUBLIC rw_core)
