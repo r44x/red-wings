@@ -1,4 +1,4 @@
-/* Controller input (SDL3): the first connected gamepad plus the keyboard, as one pad of the console.
+/* Controller input (SDL3): the keyboard and the gamepads, as one pad of the console.
    Template: rename the actions to the console's buttons (input_actions.c) and map pad_state to what
    the machine reads (SMPC report, HID shared memory ...). Gamepad buttons map by position by default
    (the bottom face button is the console's bottom button), or by label. Used from the main thread. */
@@ -28,6 +28,10 @@ void input_configure_names(const char *const names[INPUT_KEYS], bool pad_by_labe
 /* The gamepad bindings by the overlay's names ("south", "lb", "dpad_up", "stick_l_left" ...); an empty
    or unknown name leaves the action without a button. NULL: back to the layout by position. */
 void input_configure_pad(const char *const names[INPUT_KEYS]);
+/* Which devices the game reads: the overlay's p1_device value. "auto" (or NULL) the keyboard and
+   every controller, "keyboard" the keyboard alone, "pad:<SDL GUID>" that controller alone, "none"
+   nothing. F1 and L3+R3 open the overlay whatever it is. */
+void input_set_device(const char *value);
 /* Every SDL event the window receives (an SDL_Event *). */
 void input_event(const void *sdl_event);
 void input_read(pad_state *out);

@@ -3,11 +3,40 @@
 #include <SDL3/SDL.h>
 #include <string.h>
 
-static SDL_Gamepad *pad;
+/* Every connected gamepad stays open; which ones the game reads is the overlay's device choice. */
+#define MAX_PADS 8
+static SDL_Gamepad *pads[MAX_PADS];
+static int npads;
 static int keys[INPUT_KEYS];
 static bool by_label, keys_set;
 static bool held_keys[INPUT_KEYS];
-static bool menu_pressed, l3, r3;
+static bool menu_pressed;
+static bool use_keys = true, all_pads = true;   /* "auto" */
+static char only_pad[64];                        /* "pad:<GUID>": that controller's GUID */
+
+void input_set_device(const char *value)
+{
+    use_keys = !value || !value[0] || strcmp(value, "auto") == 0 || strcmp(value, "keyboard") == 0;
+    all_pads = !value || !value[0] || strcmp(value, "auto") == 0;
+    only_pad[0] = 0;
+    if (value && strncmp(value, "pad:", 4) == 0) {
+        size_t n = strlen(value + 4);
+        if (n >= sizeof only_pad) n = sizeof only_pad - 1;
+        memcpy(only_pad, value + 4, n);
+        only_pad[n] = 0;
+    }
+    if (!use_keys) memset(held_keys, 0, sizeof held_keys);
+}
+
+/* the overlay's device choice: "auto" every controller, "pad:<GUID>" that one ("keyboard", "none": none) */
+static bool pad_chosen(SDL_Gamepad *p)
+{
+    char guid[64];
+    if (all_pads) return true;
+    if (!only_pad[0]) return false;
+    SDL_GUIDToString(SDL_GetGamepadGUIDForID(SDL_GetGamepadID(p)), guid, (int)sizeof guid);
+    return strcmp(guid, only_pad) == 0;
+}
 
 void input_configure(const int k[INPUT_KEYS], bool pad_by_label)
 {
@@ -62,11 +91,18 @@ void input_configure_pad(const char *const names[INPUT_KEYS])
     }
 }
 
-static void open_first_pad(void)
+static void add_pad(SDL_JoystickID id)
+{
+    for (int i = 0; i < npads; i++)
+        if (SDL_GetGamepadID(pads[i]) == id) return;
+    if (npads < MAX_PADS && (pads[npads] = SDL_OpenGamepad(id)) != NULL) npads++;
+}
+
+static void open_pads(void)
 {
     int n = 0;
     SDL_JoystickID *ids = SDL_GetGamepads(&n);
-    if (ids && n > 0) pad = SDL_OpenGamepad(ids[0]);
+    for (int i = 0; ids && i < n; i++) add_pad(ids[i]);
     SDL_free(ids);
 }
 
@@ -79,27 +115,31 @@ void input_event(const void *sdl_event)
     }
     switch (e->type) {
     case SDL_EVENT_GAMEPAD_ADDED:
-        if (!pad) pad = SDL_OpenGamepad(e->gdevice.which);
+        add_pad(e->gdevice.which);
         break;
     case SDL_EVENT_GAMEPAD_REMOVED:
-        if (pad && SDL_GetGamepadID(pad) == e->gdevice.which) {
-            SDL_CloseGamepad(pad);
-            pad = NULL;
-            open_first_pad();
-        }
+        for (int i = 0; i < npads; i++)
+            if (SDL_GetGamepadID(pads[i]) == e->gdevice.which) {
+                SDL_CloseGamepad(pads[i]);
+                pads[i] = pads[--npads];
+                break;
+            }
         break;
     case SDL_EVENT_GAMEPAD_BUTTON_DOWN:
-    case SDL_EVENT_GAMEPAD_BUTTON_UP:
-        /* L3+R3 opens the overlay (Esc never does: Steam Input maps B to Esc) */
-        if (e->gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK) l3 = e->gbutton.down;
-        if (e->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) r3 = e->gbutton.down;
-        if (l3 && r3 && e->gbutton.down) menu_pressed = true;
+        /* L3+R3 on any controller opens the overlay, whatever the device choice (Esc never does:
+           Steam Input maps B to Esc) */
+        if (e->gbutton.button == SDL_GAMEPAD_BUTTON_LEFT_STICK || e->gbutton.button == SDL_GAMEPAD_BUTTON_RIGHT_STICK) {
+            SDL_Gamepad *p = SDL_GetGamepadFromID(e->gbutton.which);
+            if (p && SDL_GetGamepadButton(p, SDL_GAMEPAD_BUTTON_LEFT_STICK) &&
+                SDL_GetGamepadButton(p, SDL_GAMEPAD_BUTTON_RIGHT_STICK))
+                menu_pressed = true;
+        }
         break;
     case SDL_EVENT_KEY_DOWN:
     case SDL_EVENT_KEY_UP:
         if (e->key.scancode == SDL_SCANCODE_F1 && e->key.down && !e->key.repeat) menu_pressed = true;
         for (int i = 0; i < INPUT_KEYS; i++)
-            if ((int)e->key.scancode == keys[i]) held_keys[i] = e->key.down;
+            if ((int)e->key.scancode == keys[i]) held_keys[i] = e->key.down && use_keys;
         break;
     default:
         break;
@@ -107,7 +147,7 @@ void input_event(const void *sdl_event)
 }
 
 /* By position the bottom face button is the console's bottom button whatever its label says. */
-static bool face(SDL_GamepadButton position, SDL_GamepadButton label_button)
+static bool face(SDL_Gamepad *pad, SDL_GamepadButton position, SDL_GamepadButton label_button)
 {
     if (!by_label) return SDL_GetGamepadButton(pad, position);
     /* by label: find the face button labelled like the console's */
@@ -122,40 +162,57 @@ static bool face(SDL_GamepadButton position, SDL_GamepadButton label_button)
     return SDL_GetGamepadButton(pad, position);
 }
 
-void input_read(pad_state *out)
+/* One controller's buttons, by the overlay's bindings or by position / label. */
+static uint32_t pad_buttons(SDL_Gamepad *pad)
 {
-    memset(out, 0, sizeof *out);
-    if (!pad) open_first_pad();
-    for (int i = 0; i < INPUT_KEYS; i++)
-        if (held_keys[i]) out->buttons |= 1u << i;
-    if (pad && pad_set) {
+    uint32_t out = 0;
+    if (pad_set) {
         /* the overlay's bindings; a stick or trigger counts as pressed past half its travel */
         for (int i = 0; i < INPUT_KEYS; i++) {
             const pad_bind *b = &pad_binds[i];
             bool on = false;
             if (b->button >= 0) on = SDL_GetGamepadButton(pad, (SDL_GamepadButton)b->button);
             else if (b->axis >= 0) on = SDL_GetGamepadAxis(pad, (SDL_GamepadAxis)b->axis) * b->sign > 16384;
-            if (on) out->buttons |= 1u << i;
+            if (on) out |= 1u << i;
         }
-    } else if (pad) {
-        static const struct { int action; SDL_GamepadButton b; } map[] = {
-            {IN_UP, SDL_GAMEPAD_BUTTON_DPAD_UP}, {IN_DOWN, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
-            {IN_LEFT, SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {IN_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
-            {IN_L, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {IN_R, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
-            {IN_START, SDL_GAMEPAD_BUTTON_START}, {IN_SELECT, SDL_GAMEPAD_BUTTON_BACK},
-        };
-        for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
-            if (SDL_GetGamepadButton(pad, map[i].b)) out->buttons |= 1u << map[i].action;
-        if (face(SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_SOUTH)) out->buttons |= 1u << IN_A;
-        if (face(SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_EAST)) out->buttons |= 1u << IN_B;
-        if (face(SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_WEST)) out->buttons |= 1u << IN_X;
-        if (face(SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_NORTH)) out->buttons |= 1u << IN_Y;
+        return out;
     }
-    if (pad) {
-        out->lx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX);
-        out->ly = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY);
-        out->rx = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX);
-        out->ry = SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY);
+    static const struct { int action; SDL_GamepadButton b; } map[] = {
+        {IN_UP, SDL_GAMEPAD_BUTTON_DPAD_UP}, {IN_DOWN, SDL_GAMEPAD_BUTTON_DPAD_DOWN},
+        {IN_LEFT, SDL_GAMEPAD_BUTTON_DPAD_LEFT}, {IN_RIGHT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT},
+        {IN_L, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER}, {IN_R, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER},
+        {IN_START, SDL_GAMEPAD_BUTTON_START}, {IN_SELECT, SDL_GAMEPAD_BUTTON_BACK},
+    };
+    for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
+        if (SDL_GetGamepadButton(pad, map[i].b)) out |= 1u << map[i].action;
+    if (face(pad, SDL_GAMEPAD_BUTTON_SOUTH, SDL_GAMEPAD_BUTTON_SOUTH)) out |= 1u << IN_A;
+    if (face(pad, SDL_GAMEPAD_BUTTON_EAST, SDL_GAMEPAD_BUTTON_EAST)) out |= 1u << IN_B;
+    if (face(pad, SDL_GAMEPAD_BUTTON_WEST, SDL_GAMEPAD_BUTTON_WEST)) out |= 1u << IN_X;
+    if (face(pad, SDL_GAMEPAD_BUTTON_NORTH, SDL_GAMEPAD_BUTTON_NORTH)) out |= 1u << IN_Y;
+    return out;
+}
+
+/* the axis furthest from centre among the chosen controllers */
+static void stick(int16_t *v, int16_t x)
+{
+    if ((x < 0 ? -(int)x : x) > (*v < 0 ? -(int)*v : *v)) *v = x;
+}
+
+void input_read(pad_state *out)
+{
+    memset(out, 0, sizeof *out);
+    if (!npads) open_pads();
+    if (use_keys)
+        for (int i = 0; i < INPUT_KEYS; i++)
+            if (held_keys[i]) out->buttons |= 1u << i;
+    for (int i = 0; i < npads; i++) {
+        SDL_Gamepad *pad = pads[i];
+        if (!pad_chosen(pad)) continue;
+        out->buttons |= pad_buttons(pad);
+        stick(&out->lx, SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTX));
+        stick(&out->ly, SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_LEFTY));
+        stick(&out->rx, SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTX));
+        stick(&out->ry, SDL_GetGamepadAxis(pad, SDL_GAMEPAD_AXIS_RIGHTY));
     }
     out->menu = menu_pressed;
     menu_pressed = false;
@@ -163,6 +220,6 @@ void input_read(pad_state *out)
 
 void input_close(void)
 {
-    if (pad) SDL_CloseGamepad(pad);
-    pad = NULL;
+    for (int i = 0; i < npads; i++) SDL_CloseGamepad(pads[i]);
+    npads = 0;
 }

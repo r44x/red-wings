@@ -67,6 +67,7 @@ static void configure_input(void)
     }
     input_configure_names(keys, false);
     input_configure_pad(pads);
+    input_set_device(setting("p1_device"));   /* one player: the device chosen for player 1 */
 }
 
 static void apply(void *user, const char *key, const char *value)
