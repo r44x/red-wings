@@ -4,9 +4,11 @@
 #include "test.h"
 
 #include "core/json.h"
+#include "ui/choice_page.h"
 #include "ui/overlay.h"
 #include "ui/overlay_internal.h"
 #include "ui/ui_prompts.h"
+#include "ui/ui_text.h"
 
 #include <math.h>
 
@@ -662,6 +664,84 @@ static void test_text_rows(void)
     ov_def_free(&d);
 }
 
+/* A page of choices (ui/choice_page.h): moving, choosing, Back, the mouse, the panel's height and
+   drawing at a few sizes. */
+static void test_choice_page(void)
+{
+    static choice_list cl;
+    static choice_page p;
+    ov_layer l, l2;
+    canvas c;
+    memset(&cl, 0, sizeof cl);
+    memset(&p, 0, sizeof p);
+    snprintf(cl.heading, sizeof cl.heading, "Message");
+    snprintf(cl.message, sizeof cl.message, "Overwrite the data?\nIt will be lost.");
+    cl.count = 2;
+    snprintf(cl.title[0], sizeof cl.title[0], "Yes");
+    snprintf(cl.title[1], sizeof cl.title[1], "No");
+    cl.first = 1;
+    cl.back = 1;
+    choice_page_open(&p, &cl);
+    CHECK(p.sel == 1 && p.dirty);
+    CHECK(choice_page_input(&p, CHOICE_DOWN) == CHOICE_NONE && p.sel == 1);   /* the last stays */
+    CHECK(choice_page_input(&p, CHOICE_UP) == CHOICE_NONE && p.sel == 0);
+    CHECK(choice_page_input(&p, CHOICE_UP) == CHOICE_NONE && p.sel == 0);
+    CHECK(choice_page_input(&p, CHOICE_OK) == 0);
+    CHECK(choice_page_input(&p, CHOICE_BACK) == 1);   /* Back answers No */
+
+    /* a short page is shorter than a long one, both centred */
+    choice_page_layer(&p, 1920, 1080, &l);
+    cl.count = 12;
+    for (int i = 2; i < 12; i++) snprintf(cl.title[i], sizeof cl.title[i], "Slot %d", i);
+    cl.back = CHOICE_CLOSED;
+    cl.numbered = true;
+    cl.first = 11;
+    choice_page_open(&p, &cl);
+    choice_page_layer(&p, 1920, 1080, &l2);
+    CHECK(l.h < l2.h && l.w == l2.w && l.y > l2.y && l2.h <= 594);
+    CHECK(p.scroll > 0);   /* the focused last slot is in view */
+    CHECK(choice_page_input(&p, CHOICE_BACK) == CHOICE_CLOSED);
+
+    /* the mouse: a click on the focused card chooses it, on the close button goes back */
+    CHECK(canvas_init(&c, l2.w, l2.h));
+    choice_page_draw(&p, &c, 1920, 1080);
+    CHECK(!p.dirty);
+    {
+        float s = (float)l2.w / 850.0f, cx = (float)l2.x + (850 - 34) * s, cy = (float)l2.y + 34 * s;
+        CHECK(choice_page_mouse(&p, 1920, 1080, cx, cy, true, false, 0) == CHOICE_NONE && p.hover_close);
+        CHECK(choice_page_mouse(&p, 1920, 1080, cx, cy, false, true, 0) == CHOICE_CLOSED);
+        CHECK(choice_page_mouse(&p, 1920, 1080, (float)l2.x + 400 * s, (float)l2.y + 200 * s, true, false, 0) == CHOICE_NONE);
+        CHECK(choice_page_mouse(&p, 1920, 1080, (float)l2.x + 400 * s, (float)l2.y + 200 * s, false, true, 0) == p.sel);
+    }
+    canvas_free(&c);
+
+    /* every size from the compact window up draws inside its layer */
+    {
+        static const int sizes[][2] = {{480, 272}, {960, 544}, {1280, 720}, {3840, 2160}};
+        for (int i = 0; i < 4; i++) {
+            choice_page_layer(&p, sizes[i][0], sizes[i][1], &l);
+            CHECK(l.x >= 0 && l.y >= 0 && l.x + l.w <= sizes[i][0] && l.y + l.h <= sizes[i][1]);
+            CHECK(canvas_init(&c, l.w, l.h));
+            choice_page_draw(&p, &c, sizes[i][0], sizes[i][1]);
+            canvas_free(&c);
+        }
+    }
+    CHECK(ui_text_covers(UI_FONT_500, "Save data, caf\xC3\xA9"));
+#ifdef RW_UI_JAPANESE
+    CHECK(ui_text_covers(UI_FONT_500, "\xE3\x82\xBB\xE3\x83\xBC\xE3\x83\x96\xE3\x80\x82"));   /* Japanese: the fallback */
+#else
+    CHECK(!ui_text_covers(UI_FONT_500, "\xE3\x82\xBB\xE3\x83\xBC\xE3\x83\x96"));   /* Japanese */
+#endif
+    {   /* Japanese lines break between characters, never before a closing mark: with room for two,
+           "AA,AA," (A hiragana a, "," the ideographic comma) is A / A, / A / A, */
+        ui_type t = ui_type_of(UI_FONT_500, 16, 1.2f);
+        float two = ui_text_width(&t, "\xE3\x81\x82\xE3\x81\x82");
+        CHECK(ui_text_wrap(NULL, &t, 0, 0, two, "\xE3\x81\x82\xE3\x81\x82\xE3\x80\x81\xE3\x81\x82\xE3\x81\x82\xE3\x80\x81",
+                           ui_rgb(0, 0, 0)) == 4);
+        CHECK(ui_text_wrap(NULL, &t, 0, 0, two, "\xE3\x81\x82\xE3\x81\x82\xE3\x81\x82\xE3\x81\x82", ui_rgb(0, 0, 0)) == 2);
+    }
+}
+
 int main(void)
 {
     test_definition();
@@ -670,5 +750,6 @@ int main(void)
     test_bindings();
     test_players();
     test_drawing();
+    test_choice_page();
     TEST_DONE();
 }

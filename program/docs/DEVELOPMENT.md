@@ -75,4 +75,4 @@ overlay_demo.bat  Windows: the overlay in a test window
 
 ## Licences
 
-Red Wings is MIT-licensed. It uses [SDL3](https://libsdl.org) (zlib), [TinyCC](https://github.com/TinyCC/tinycc) (LGPL 2.1), the fonts Inter Tight, Space Grotesk and JetBrains Mono (SIL OFL 1.1) and [Kenney](https://kenney.nl)'s Input Prompts (CC0). TinyCC is built as a separate program, `rw-tcc`, and must never be linked into Red Wings. SDL3 and TinyCC are git submodules in `libs/`: `program/scripts/bootstrap.bat` (or `.sh`) fetches them; the fonts and the prompts are baked into headers in `libs/fonts` and `libs/kenney`.
+Red Wings is MIT-licensed. It uses [SDL3](https://libsdl.org) (zlib), [TinyCC](https://github.com/TinyCC/tinycc) (LGPL 2.1), the fonts Inter Tight, Space Grotesk, JetBrains Mono and Noto Sans JP (SIL OFL 1.1) and [Kenney](https://kenney.nl)'s Input Prompts (CC0). TinyCC is built as a separate program, `rw-tcc`, and must never be linked into Red Wings. SDL3 and TinyCC are git submodules in `libs/`: `program/scripts/bootstrap.bat` (or `.sh`) fetches them; the fonts and the prompts are baked into headers in `libs/fonts` and `libs/kenney`.

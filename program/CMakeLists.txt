@@ -17,6 +17,9 @@ option(RW_COPY_TO_SOURCE "Copy the built executables to ../builds" ON)
 
 # ---- warnings -----------------------------------------------------------------
 option(RW_WERROR "Treat warnings in our own code as errors (CI)" OFF)
+# Japanese text in the overlay (a game's Japanese messages): Noto Sans JP, libs/fonts/ui_fonts_jp.h,
+# about 3.4 MB in the program. On here: the Japanese release's message dialogs are shown in it.
+option(RW_UI_JAPANESE "Build the overlay with the Japanese fallback font" ON)
 if(MSVC)
   set(RW_WARNINGS /W4 /utf-8 /wd4996)
   add_compile_definitions(_CRT_SECURE_NO_WARNINGS UNICODE _UNICODE)
@@ -117,6 +120,9 @@ add_library(rw_ui STATIC
 target_include_directories(rw_ui PUBLIC src PRIVATE ${RW_LIBS_DIR})   # fonts/ui_fonts.h, kenney/prompts.h
 target_link_libraries(rw_ui PUBLIC rw_core)
 target_compile_options(rw_ui PRIVATE ${RW_WARNINGS})
+if(RW_UI_JAPANESE)
+  target_compile_definitions(rw_ui PUBLIC RW_UI_JAPANESE=1)   # its tests check the fallback
+endif()
 
 # ---- the launcher's state, drawing and providers (no SDL; docs/LAUNCHER.md) ----------------------
 # launcher_project.c is the project's: the versions it supports, prepare and play.
@@ -346,6 +352,9 @@ endif()
 install(FILES "${RW_SDL_DIR}/LICENSE.txt" DESTINATION licenses RENAME SDL3-zlib.txt)
 install(FILES "${RW_LIBS_DIR}/fonts/OFL-InterTight.txt" "${RW_LIBS_DIR}/fonts/OFL-SpaceGrotesk.txt"
               "${RW_LIBS_DIR}/fonts/OFL-JetBrainsMono.txt" DESTINATION licenses)
+if(RW_UI_JAPANESE)
+  install(FILES "${RW_LIBS_DIR}/fonts/OFL-NotoSansJP.txt" DESTINATION licenses)
+endif()
 install(FILES "${RW_LIBS_DIR}/kenney/License.txt" DESTINATION licenses RENAME Kenney-Input-Prompts-CC0.txt)
 
 set(CPACK_PACKAGE_NAME "rw")

@@ -86,7 +86,7 @@ The overlay is the menu that opens over the game with **F1**, or **L3+R3** on a 
 - **Size:** the panel is 850×595 (1.43:1) at 1080p and grows with window height / 1080. It never shrinks below that.
   - With a 5% gap on each side, a window smaller than about 945×661 switches to **compact** mode: full window and no rounded border.
   - Compact mode (the PSP 480×272 boards) keeps only the Select and Close hints, puts L1/R1 icons on the tab bar, and scrolls the tab bar to keep the current tab visible.
-- **Fonts:** Space Grotesk (title), Inter Tight (text) and JetBrains Mono (keycaps, numbers). All three are under the SIL OFL, and their credits go in the Recompilation tab.
+- **Fonts:** Space Grotesk (title), Inter Tight (text) and JetBrains Mono (keycaps, numbers). All three are under the SIL OFL, and their credits go in the Recompilation tab. Built with `-DRW_UI_JAPANESE=ON` (a game whose messages can be Japanese), characters they lack come from Noto Sans JP 500 (`libs/fonts/ui_fonts_jp.h`, JIS X 0208, SIL OFL; credit it too), and wrapped text also breaks between Japanese characters, never before a closing mark or small kana.
 - **Button prompts:** Kenney Input Prompts 1.5 (CC0). `program/scripts/icons_to_c.py` turns the SVG outlines of the icons in use into `libs/kenney/prompts.h`, drawn at any size in two colours (the shape, and the highlighted part such as a D-pad's pressed side, in the accent). The families are Keyboard & Mouse, Xbox, PlayStation, Switch and Steam Deck.
   - The family comes from the SDL gamepad type, and unknown pads use Xbox. The Button prompts setting is Auto or a forced family.
   - Prompts follow the last device actually used. The mouse counts after a click or about 8 px of movement.

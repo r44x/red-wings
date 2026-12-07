@@ -158,9 +158,9 @@ static const uint8_t *frame(void)
 }
 
 /* The PSP's message dialog (machine/hle_misc.c) as a page over the game, in the overlay's look: the
-   game's text, then Yes / No (No first when the game asks so; Back answers No) or OK. A text the
-   overlay's fonts can't draw (the Japanese release's) is confirmed at once, as before there was a
-   page. */
+   game's text, then Yes / No (No first when the game asks so; Back answers No) or OK. Japanese text
+   is drawn in the overlay's fallback face (RW_UI_JAPANESE); a text no face can draw is confirmed at
+   once, as before there was a page. */
 static void message_page(void)
 {
     psp *p = G.p;

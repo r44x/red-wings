@@ -1,6 +1,9 @@
 #include "ui/ui_text.h"
 
 #include "fonts/ui_fonts.h"
+#ifdef RW_UI_JAPANESE
+#include "fonts/ui_fonts_jp.h"   /* Noto Sans JP: the fallback for Japanese text */
+#endif
 #include "ui/ui_path.h"
 
 #include <math.h>
@@ -58,8 +61,21 @@ static uint32_t to_upper(uint32_t cp)
     return cp;
 }
 
-/* The glyph index of a character (binary search; glyphs are sorted by code point). */
-static int glyph_of(const uif_face *f, uint32_t cp)
+/* Faces by number: the overlay's (UI_FONTS of them), then the fallback for characters they lack */
+#ifdef RW_UI_JAPANESE
+#define FALLBACK UI_FONTS
+#endif
+
+static const uif_face *face(int font)
+{
+#ifdef RW_UI_JAPANESE
+    if (font == FALLBACK) return &uif_jp_faces[UIF_JP_500];
+#endif
+    return &uif_faces[font];
+}
+
+/* The glyph index of a character in f, or -1 (binary search; glyphs are sorted by code point). */
+static int find(const uif_face *f, uint32_t cp)
 {
     int lo = 0, hi = f->nglyphs - 1;
     while (lo <= hi) {
@@ -68,7 +84,22 @@ static int glyph_of(const uif_face *f, uint32_t cp)
         if (f->glyphs[mid].cp < cp) lo = mid + 1;
         else hi = mid - 1;
     }
-    return cp == '?' ? 0 : glyph_of(f, '?');
+    return -1;
+}
+
+/* The glyph of a character: in font, else in the fallback face (*font changes to it), else '?'. */
+static int glyph_of(int *font, uint32_t cp)
+{
+    int gi = find(face(*font), cp);
+    if (gi >= 0) return gi;
+#ifdef RW_UI_JAPANESE
+    if ((gi = find(face(FALLBACK), cp)) >= 0) {
+        *font = FALLBACK;
+        return gi;
+    }
+#endif
+    gi = find(face(*font), '?');
+    return gi >= 0 ? gi : 0;
 }
 
 static int kern_of(const uif_face *f, int a, int b)
@@ -87,7 +118,7 @@ static int kern_of(const uif_face *f, int a, int b)
 /* Rasterises a glyph at scale with its origin offset by sub (0..1) pixels to the right. */
 static const cached_glyph *glyph_mask(int font, int gi, float size, int sub4)
 {
-    const uif_face *f = &uif_faces[font];
+    const uif_face *f = face(font);
     const uif_glyph *g = &f->glyphs[gi];
     uint32_t qsize = (uint32_t)lrintf(size * 8);
     uint32_t hi = 1u + ((uint32_t)font << 24) + (uint32_t)gi, lo = (qsize << 2) | (uint32_t)sub4;
@@ -176,40 +207,44 @@ static const cached_glyph *glyph_mask(int font, int gi, float size, int sub4)
 /* Walks a string: calls draw for each glyph with its pen position. Returns the advance. */
 static float run(canvas *c, const ui_type *t, float x, float baseline, const char *s, ui_color col, float max_w)
 {
-    const uif_face *f = &uif_faces[t->font];
     /* the pen counts from the string's own start (x's fraction): a string lands on the same
        quarter pixels wherever it is drawn, a window or a layer of it */
-    float scale = t->size / (float)f->upem, xi = floorf(x), x0 = x - xi, pen = x0;
-    int prev = -1;
+    float xi = floorf(x), x0 = x - xi, pen = x0;
+    int prev = -1, prev_font = -1;
     while (*s) {
         uint32_t cp = next_cp(&s);
-        int gi;
+        int font = t->font, gi;
+        const uif_face *f;
+        float scale;
         if (t->upper) cp = to_upper(cp);
-        gi = glyph_of(f, cp);
-        if (prev >= 0) pen += kern_of(f, prev, gi) * scale;
+        gi = glyph_of(&font, cp);
+        f = face(font);
+        scale = t->size / (float)f->upem;
+        if (prev >= 0 && prev_font == font) pen += kern_of(f, prev, gi) * scale;
         if (max_w > 0 && pen - x0 + f->glyphs[gi].advance * scale > max_w) break;
         if (c && f->glyphs[gi].npts) {
             float px = floorf(pen);
             int sub4 = (int)((pen - px) * 4.0f) & 3;
-            const cached_glyph *g = glyph_mask(t->font, gi, t->size, sub4);
+            const cached_glyph *g = glyph_mask(font, gi, t->size, sub4);
             if (g->mask) canvas_mask(c, g->mask, g->w, g->h, (int)xi + (int)px + g->x0, (int)lrintf(baseline) + g->y0, col);
         }
         pen += f->glyphs[gi].advance * scale + t->spacing;
         prev = gi;
+        prev_font = font;
     }
     return pen - x0;
 }
 
-/* Whether the font has a glyph for every character of s (spaces and line breaks aside). */
+/* Whether the font (or the fallback face) has a glyph for every character of s (spaces and line
+   breaks aside). */
 bool ui_text_covers(int font, const char *s)
 {
-    const uif_face *f = &uif_faces[font];
     while (*s) {
         uint32_t cp = next_cp(&s);
-        int gi;
+        int fo = font, gi;
         if (cp <= ' ' || cp == 0xA0) continue;
-        gi = glyph_of(f, cp);
-        if (f->glyphs[gi].cp != cp) return false;
+        gi = glyph_of(&fo, cp);
+        if (face(fo)->glyphs[gi].cp != cp) return false;
     }
     return true;
 }
@@ -217,7 +252,7 @@ bool ui_text_covers(int font, const char *s)
 /* The baseline in a line box: the design tool centres the font's ascent + descent in the line. */
 static float baseline_of(const ui_type *t, float top)
 {
-    const uif_face *f = &uif_faces[t->font];
+    const uif_face *f = face(t->font);
     float scale = t->size / (float)f->upem;
     float content = (f->ascent - f->descent) * scale, line = t->size * (t->line > 0 ? t->line : 1.2f);
     return top + (line - content) * 0.5f + f->ascent * scale;
@@ -249,6 +284,43 @@ float ui_text_fit(canvas *c, const ui_type *t, float x, float top, float max_w, 
     return ui_text(c, t, x, top, buf, col);
 }
 
+/* Japanese and Chinese characters, between which a line may break as at a space */
+static bool cjk(uint32_t cp)
+{
+    return (cp >= 0x2E80 && cp <= 0x9FFF) || (cp >= 0xF900 && cp <= 0xFAFF) || (cp >= 0xFF00 && cp <= 0xFFEF);
+}
+
+/* Characters a line doesn't start with (Japanese line-breaking rules: closing marks, small kana) */
+static bool no_line_start(uint32_t cp)
+{
+    static const uint32_t list[] = {
+        0x3001, 0x3002, 0xFF0C, 0xFF0E, 0x30FB, 0xFF1A, 0xFF1B, 0xFF1F, 0xFF01, 0x30FC, 0x2026, 0x2025,
+        0xFF09, 0x300D, 0x300F, 0x3011, 0x3015, 0x3009, 0x300B, 0xFF3D, 0xFF5D, 0x301F, 0x309B, 0x309C,
+        0x3041, 0x3043, 0x3045, 0x3047, 0x3049, 0x3063, 0x3083, 0x3085, 0x3087, 0x308E,
+        0x30A1, 0x30A3, 0x30A5, 0x30A7, 0x30A9, 0x30C3, 0x30E3, 0x30E5, 0x30E7, 0x30EE, 0x30F5, 0x30F6,
+        ')', ']', '}', ',', '.', '!', '?', ':', ';'};
+    for (size_t i = 0; i < sizeof list / sizeof list[0]; i++)
+        if (list[i] == cp) return true;
+    return false;
+}
+
+/* The length of the word at s: up to a space or line break, or up to a place next to a Japanese
+   character where the line may break (not before a character a line doesn't start with). */
+static size_t word_len(const char *s)
+{
+    const char *p = s;
+    while (*p && *p != ' ' && *p != '\n') {
+        const char *q = p, *r;
+        uint32_t cp = next_cp(&q), nx;
+        if (!*q || *q == ' ' || *q == '\n') return (size_t)(q - s);
+        r = q;
+        nx = next_cp(&r);
+        if ((cjk(cp) || cjk(nx)) && !no_line_start(nx)) return (size_t)(q - s);
+        p = q;
+    }
+    return (size_t)(p - s);
+}
+
 int ui_text_wrap(canvas *c, const ui_type *t, float x, float top, float max_w, const char *s, ui_color col)
 {
     char line[1024];
@@ -258,8 +330,7 @@ int ui_text_wrap(canvas *c, const ui_type *t, float x, float top, float max_w, c
         size_t len = 0, best = 0;
         /* the longest run of whole words that fits */
         while (s[len] && s[len] != '\n') {
-            size_t end = len;
-            while (s[end] && s[end] != ' ' && s[end] != '\n') end++;
+            size_t end = len + word_len(s + len);
             if (end >= sizeof line) break;
             memcpy(line, s, end);
             line[end] = 0;

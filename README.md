@@ -59,6 +59,6 @@ Building, the command line and the code layout are in [program/docs/DEVELOPMENT.
 
 ## Licence
 
-Red Wings is MIT-licensed. It uses [SDL3](https://libsdl.org) (zlib) and [TinyCC](https://github.com/TinyCC/tinycc) (LGPL), the fonts Inter Tight, Space Grotesk and JetBrains Mono (SIL Open Font License 1.1), and Kenney's Input Prompts (CC0). Details are in [DEVELOPMENT.md](program/docs/DEVELOPMENT.md#licences).
+Red Wings is MIT-licensed. It uses [SDL3](https://libsdl.org) (zlib) and [TinyCC](https://github.com/TinyCC/tinycc) (LGPL), the fonts Inter Tight, Space Grotesk, JetBrains Mono and Noto Sans JP (SIL Open Font License 1.1), and Kenney's Input Prompts (CC0). Details are in [DEVELOPMENT.md](program/docs/DEVELOPMENT.md#licences).
 
 Red Wings is an independent fan project. It is not affiliated with, endorsed by or sponsored by Square Enix or Sony. *Final Fantasy IV* is © Square Enix; PSP is a trademark of Sony Interactive Entertainment.

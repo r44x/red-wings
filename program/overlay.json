@@ -3,7 +3,7 @@
   "players": {"max": 1, "per_player_prompts": false},
   "about": {
     "version": "",
-    "licences": "Red-Wings (MIT), SDL3 (zlib), TinyCC (LGPL), Inter Tight, Space Grotesk and JetBrains Mono (OFL), Kenney Input Prompts (CC0).",
+    "licences": "Red-Wings (MIT), SDL3 (zlib), TinyCC (LGPL), Inter Tight, Space Grotesk, JetBrains Mono and Noto Sans JP (OFL), Kenney Input Prompts (CC0).",
     "disclaimer": "Red-Wings is an independent fan project. It is not affiliated with, endorsed by or sponsored by Square Enix or Sony. All trademarks belong to their owners."
   },
   "launcher": {"console": "Sony PSP", "facts": ["product_code", "format", "version", "native_code"], "actions": []},

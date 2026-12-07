@@ -1,7 +1,9 @@
 /* Text in the overlay's three fonts (libs/fonts/ui_fonts.h, SIL OFL): Inter Tight for the text,
    Space Grotesk for titles, JetBrains Mono for keycaps and numbers. Glyphs are rasterised from
    their outlines at the size asked for (any size, with quarter-pixel positioning) and cached.
-   Strings are UTF-8; characters the fonts lack show as '?'. Main thread only (the cache). */
+   Strings are UTF-8; characters the fonts lack show as '?'. Built with RW_UI_JAPANESE (CMake
+   option), characters they lack come from Noto Sans JP (libs/fonts/ui_fonts_jp.h) when it has them,
+   and lines also break between Japanese characters. Main thread only (the cache). */
 #ifndef RW_UI_TEXT_H
 #define RW_UI_TEXT_H
 
