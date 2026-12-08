@@ -410,6 +410,7 @@ static bool save_frame(psp *p, const char *path)
 /* boot's per-vblank hook: screenshots (--shots every, --shot-from first) to <data>/shots/vNNNNNN.png,
    and scripted pad input (--input "from-to:MASK,..." in vblanks, PSP_CTRL_* bits in hex). */
 #define MAX_PRESSES 512
+#define MAX_WALKS 64     /* --walk options: a long route is many walks, one per map */
 typedef struct { uint64_t t; int nleg; bool started; char dir[64]; int to[64]; } walk_plan;   /* --walk */
 /* a game state: every word at addr, masked by mask, non-zero (zero when the condition is negated) */
 typedef struct { int n; uint32_t addr[4], mask[4]; bool zero[4]; } state_test;
@@ -435,6 +436,13 @@ typedef struct {
        form: wait it out) */
     state_test idle[4];
     int nidle;
+    /* --hold a[&m][,!b[&m]...]:MASK/N[@t]: from clock t, MASK held, on top of the pulses, for the first N
+       vblanks of each time the state holds (L and R in a battle: the party runs from random battles,
+       which Attack alone can't always win; a battle that can't be fled is fought after N, since holding
+       them stalls it) */
+    state_test hold;
+    uint32_t hold_mask, hold_for, hold_n;
+    uint64_t hold_from;
     /* --settle n: no busy pulses for n vblanks after the player's tile jumps (a map change): a press
        while the next map fades in starts an examine there (Kaipo's gate: "Monster-in-a-box!") */
     uint32_t settle;
@@ -446,7 +454,8 @@ typedef struct {
     uint32_t walker, walk_step, walk_hold;
     int nwalk, cur_walk, cur_leg, still;
     int last_x, last_y;
-    walk_plan walk[16];
+    int wait_left;   /* a W leg under way: vblanks left, -1 when none */
+    walk_plan walk[MAX_WALKS];
 } boot_hook;
 
 static uint32_t guest_u16(const psp *p, uint32_t a)
@@ -485,6 +494,20 @@ static uint32_t walk_buttons(boot_hook *h, const psp *p)
             continue;
         }
         char d = w->dir[h->cur_leg];
+        /* "W70": 70 vblanks of control with nothing pressed (after a scene or a ladder the game ignores the
+           pad for a while, which a leg would take for a wall) */
+        if (d == 'W') {
+            if (h->wait_left < 0) h->wait_left = w->to[h->cur_leg];
+            if (h->wait_left <= 0) {
+                h->wait_left = -1;
+                h->cur_leg++;
+                h->still = 0;
+                jumped = false;
+                continue;
+            }
+            h->wait_left--;
+            return 0;
+        }
         /* a lowercase leg is exact: a step too far (a battle that starts as a step ends can add one)
            is walked back */
         bool exact = d >= 'a';
@@ -589,11 +612,18 @@ static void boot_vblank(psp *p, void *user)
         h->settle_x = x;
         h->settle_y = y;
     }
+    if (!busy) h->hold_n = 0;
     if (busy) {
         bool idle = p->vblanks < h->settle_until;
         for (int i = 0; i < h->nidle && !idle; i++) idle = state_holds(p, &h->idle[i]);
         if (h->nbusy && !idle && h->busy_count % h->busy_period < h->busy_period / 2)   /* the k-th pulse: mask k */
             buttons = h->busy_mask[h->busy_count / h->busy_period % (uint64_t)h->nbusy];
+        if (h->hold_mask && h->clock >= h->hold_from && state_holds(p, &h->hold)) {
+            if (h->hold_n < h->hold_for) buttons |= h->hold_mask;
+            h->hold_n++;
+        } else {
+            h->hold_n = 0;
+        }
         h->busy_count++;
     } else {
         bool walking = h->cur_walk < h->nwalk && h->clock >= h->walk[h->cur_walk].t;
@@ -631,7 +661,8 @@ static void boot_vblank(psp *p, void *user)
             for (int i = 0; i < 16; i++) printf(" %02X", m[i]);
             /* the input timeline's clock (it only runs while the player has control under --free):
                where a scripted walk after a scene has to start */
-            if (h->free.n) printf(" clock %llu", (unsigned long long)h->clock);
+            if (h->free.n) printf(" clock %llu leg %d.%d buttons %04X", (unsigned long long)h->clock, h->cur_walk, h->cur_leg,
+                                  (unsigned)p->buttons);
             printf("\n");
         }
     }
@@ -717,6 +748,20 @@ static int cmd_boot(int argc, char **argv)
             if (!q || *q) { fprintf(stderr, "--idle: expected a[&m][,!b[&m]...] (hex), at most 4 times\n"); return 2; }
             hook.nidle++;
         }
+        else if (strcmp(argv[i], "--hold") == 0 && i + 1 < argc) {
+            const char *q = parse_state(argv[++i], &hook.hold);
+            unsigned mask = 0, frames = 0;
+            unsigned long long from = 0;
+            int used = 0;
+            if (!q || *q != ':' || sscanf(q + 1, "%x/%u%n", &mask, &frames, &used) != 2 || !mask || !frames
+                || (q[1 + used] && sscanf(q + 1 + used, "@%llu", &from) != 1)) {
+                fprintf(stderr, "--hold: expected a[&m][,!b[&m]...]:MASK/N[@t] (hex, then vblanks and a clock)\n");
+                return 2;
+            }
+            hook.hold_from = from;
+            hook.hold_mask = mask;
+            hook.hold_for = frames;
+        }
         else if (strcmp(argv[i], "--settle") == 0 && i + 1 < argc) {
             hook.settle = (uint32_t)strtoul(argv[++i], NULL, 0);
             hook.settle_x = -1;
@@ -733,14 +778,14 @@ static int cmd_boot(int argc, char **argv)
             const char *q = argv[++i];
             unsigned long long t = 0;
             int used = 0;
-            walk_plan *w = &hook.walk[hook.nwalk < 16 ? hook.nwalk : 15];
-            bool ok = hook.nwalk < 16 && sscanf(q, "%llu:%n", &t, &used) == 1 && used > 0;
+            walk_plan *w = &hook.walk[hook.nwalk < MAX_WALKS ? hook.nwalk : MAX_WALKS - 1];
+            bool ok = hook.nwalk < MAX_WALKS && sscanf(q, "%llu:%n", &t, &used) == 1 && used > 0;
             w->t = t;
             w->nleg = 0;
             q += used;
             while (ok && *q) {
                 int to;
-                if (w->nleg >= 64 || !*q || !strchr("UDLRudlr", *q) || sscanf(q + 1, "%d%n", &to, &used) != 1) { ok = false; break; }
+                if (w->nleg >= 64 || !*q || !strchr("UDLRudlrW", *q) || sscanf(q + 1, "%d%n", &to, &used) != 1) { ok = false; break; }
                 w->dir[w->nleg] = *q;
                 w->to[w->nleg++] = to;
                 q += 1 + used;
@@ -749,6 +794,7 @@ static int cmd_boot(int argc, char **argv)
             if (!ok || !w->nleg) { fprintf(stderr, "--walk: expected t:U137,R106,... (clock, then a direction and a tile per leg)\n"); return 2; }
             hook.nwalk++;
             hook.last_x = -1;
+            hook.wait_left = -1;
         }
         else if (strcmp(argv[i], "--busy-input") == 0 && i + 1 < argc) {
             /* "MASK[+MASK...]/P": one pulse every P vblanks, each pulse the next mask in turn */
@@ -1023,7 +1069,8 @@ static void help(void)
            "       [--trace-hle] [--trace-from v] [--interp] [--draw-from v] [--watch a] [--wav f] [--scale 2]\n"
            "       [--skip-movies]\n"
            "       [--dump-ram] [--free a[&m][,!b[&m]...]@v[-w]] [--busy-input MASK[+MASK...]/P]\n"
-           "       [--idle a[&m][,!b...]] [--settle n] [--walker tile,step[/MASK]] [--walk t:U137,R106,...]\n"
+           "       [--idle a[&m][,!b...]] [--hold a[&m][,!b...]:MASK/N[@t]] [--settle n] [--walker tile,step[/MASK]]\n"
+           "       [--walk t:U137,R106,W70,...]\n"
            "                       runs the game headless (a title ID such as ULUS10560, or a\n"
            "                       decrypted EBOOT.BIN) for at most n instructions, then says\n"
            "                       where and why it stopped and saves <data>/boot.png;\n"
@@ -1048,7 +1095,10 @@ static void help(void)
            "                       is non-zero and at each !b zero, and --busy-input's pulses\n"
            "                       play otherwise (one every P vblanks, each mask in turn;\n"
            "                       --idle, up to 4 times: none while its words, read as\n"
-           "                       --free's, all match; --settle: none for n vblanks after\n"
+           "                       --free's, all match; --hold: MASK held with the pulses for the\n"
+           "                       first N vblanks its words match, from clock t (L+R in\n"
+           "                       battle: flee);\n"
+           "                       --settle: none for n vblanks after\n"
            "                       --walker's tile jumps, a map change);\n"
            "                       from clock w the timeline runs every vblank again;\n"
            "                       --walk: at clock t the timeline waits while the player walks\n"
@@ -1056,7 +1106,8 @@ static void help(void)
            "                       ends on a map change or against a wall), steered by the tile\n"
            "                       at --walker's tile (x, y as u16) and its step byte (non-zero\n"
            "                       while a step is under way), MASK held too\n");
-    printf("                       (u137: exact, a step too far is walked back)\n");
+    printf("                       (u137: exact, a step too far is walked back; W70: wait out 70\n"
+           "                       vblanks of control, after a scene or a ladder)\n");
     /* two strings: C99 promises only 4095 characters in one */
     printf("  recompile <ver|elf> [--recomp-dir d]\n"
            "                       the game's code as C, built by rw-tcc into\n"

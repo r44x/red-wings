@@ -37,10 +37,12 @@ rw --cli boot <ver|elf> [n] [--vblanks v] [--shots s] [--shot-from f] [--input a
                                 draws at 960x544 and the screenshots are 2x; --skip-movies: every movie ends as it
                                 starts (the deep test's routes use it; `title` plays the intro movie)
                                 [--dump-ram] [--free a[&m],!b...@v[-w]] [--busy-input MASK/P] [--idle a[&m],!b...]
-                                [--settle n] [--walker tile,step/MASK] [--walk t:U137,R106,...]
+                                [--settle n] [--walker tile,step/MASK] [--walk t:U137,R106,W60,...]
+                                [--hold a[&m],...:MASK/N@t]
                                 --dump-ram: the guest RAM next to each screenshot (find flags by diffing states);
                                 the rest plays a route that battles and scenes can't break: input only while the
-                                game gives control, confirm pulses otherwise, walks steered by Cecil's tile
+                                game gives control, confirm pulses otherwise (--hold: L+R held first in
+                                battles, to run), walks steered by Cecil's tile (W60: wait for control)
                                 (DESIGN.md, "Scripted walking"; the deep test's `mist` scenario uses them)
 rw --cli disasm <ver|elf> <addr|+off> [count]   disassembles the loaded game
 rw --cli recompile <ver|elf> [--recomp-dir d]   the game's code as C, built by rw-tcc into <data>/recomp/<code hash>;

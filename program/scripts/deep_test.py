@@ -44,6 +44,7 @@ EXE = '.exe' if os.name == 'nt' else ''
 
 # ---- buttons (PSP_CTRL_* bits, pspsdk pspctrl.h) -----------------------------------------------------------
 START, CROSS, CIRCLE, TRIANGLE = 0x0008, 0x4000, 0x2000, 0x1000
+L_TRIGGER, R_TRIGGER = 0x0100, 0x0200
 UP, RIGHT, DOWN, LEFT = 0x0010, 0x0020, 0x0040, 0x0080
 # Confirm and cancel: Cross and Circle on a European or American console, the other way round on a Japanese
 # one (the game asks the console, sceImposeGetLanguageMode). Scenarios use these; for_version maps them.
@@ -198,6 +199,38 @@ TO_TELLAH = exact(['U28', 'L21', 'U26', 'L19', 'U25', 'L15', 'U23', 'L14', 'U22'
 # USA, Rosa's scene at 8358)
 ROSA_WALKS = [(4500, KAIPO), (8300, INN_OUT), (8320, TO_ROSA), (8330, ['U6']), (8370, ROSA_OUT), (8380, KAIPO_OUT),
               (8390, TO_WATERWAY), (8460, TO_TELLAH)]
+# Past Tellah (2026-12-08, DESIGN.md "Scripted walking"), each walk one map; "W" legs wait for control after a
+# scene or a ladder, and from LAKE_FLEE on the party runs from random battles (L+R held for the first 1,500
+# vblanks of each; Attack alone loses to the Red Mousses). Tellah's "joined the party" first; up his ladder to
+# (7,13), onto the ledge and up the ladder at (6,12) to the upper level (layer B), round to the exit (2,1)
+PAST_TELLAH = ['W200', 'u13', 'l6', 'U11', 'W60', 'u10', 'r7', 'u7', 'l5', 'u6', 'l3', 'u4', 'l2', 'U1']
+# Underground Waterway B2 (32x31) from (26,28), over the bridges to the save room's door (2,17)
+B2_TO_SAVE_ROOM = ['W30', 'u21', 'r27', 'u20', 'r28', 'u17', 'r29', 'u13', 'l28', 'u9', 'l26', 'd11', 'd12', 'l25',
+                   'd23', 'l24', 'd25', 'l22', 'u24', 'u20', 'l20', 'd21', 'l18', 'd25', 'l12', 'd27', 'l10', 'd28', 'l6',
+                   'u27', 'l5', 'u19', 'l4', 'u18', 'l2', 'U17']
+# the save room (9x14) from (4,11): up onto the save point starts the camp scene ("Who is Anna?"), which
+# revives Rydia; then out at the top (4,1). The scene gives control between its lines (about 780 vblanks of
+# it on USA), so the walk out waits 1,000; the pad is ignored for a while after the scene: repeated legs
+SAVE_ROOM = [['W30', 'U1'], ['W1000', 'U1', 'U1', 'U1']]
+# back on B2 at (2,8), round to its door (16,7); then B3 (34x30) from (25,7) to (8,7); then Underground
+# Waterway North (33x37) from (12,27) to (6,10), and (33x32) from (13,23) out to the world map at (143,65)
+B2_NORTH = ['W30', 'r10', 'd12', 'l8', 'd14', 'd15', 'r12', 'd16', 'r13', 'd17', 'r16', 'U7']
+B3 = ['W60', 'l24', 'd11', 'l19', 'd12', 'l18', 'd16', 'l10', 'u14', 'l8', 'U7']
+NORTH = [['W60', 'u18', 'l11', 'u17', 'l10', 'u15', 'l7', 'u13', 'l6', 'U10'],
+         ['W60', 'u17', 'r14', 'u16', 'r15', 'u10', 'r24', 'd12', 'r27', 'U8']]
+# the world map's grass ringed by mountains, to the cave (139,59): the lake above the falls (map 0x47), whose
+# water carries the party down the falls (the pad is ignored for about 250 vblanks after); the basin (31x37)
+# from (14,11) to its door (9,15) by the upper
+# layer; Underground Lake B1 (36x28) from (9,19) into the water at (20,12), short of the tile where
+# Octomammoth rises (20,8), which confirm pulses can't beat
+TO_LAKE = [['W60', 'l141', 'u64', 'l140', 'u60', 'l139', 'U59'], ['W60', 'D30'],
+           ['W200', 'r17', 'u9', 'r20', 'd12', 'r21', 'd14', 'l20', 'd15', 'l19', 'd25', 'l14', 'u24', 'l12', 'u23',
+            'l10', 'u16', 'l9', 'U15'],
+           ['W60', 'r12', 'u18', 'r24', 'u16', 'r25', 'u13', 'l23', 'd15', 'd16', 'l21', 'u15', 'l20', 'u12']]
+LAKE_FLEE = 8700
+FLEE_FOR = 3000   # vblanks of L+R at the start of each battle from LAKE_FLEE (1,500 didn't flee two Tiny Mages)
+LAKE_WALKS = ROSA_WALKS + [(LAKE_FLEE, w) for w in [PAST_TELLAH, B2_TO_SAVE_ROOM] + SAVE_ROOM + [B2_NORTH, B3] + NORTH
+                           + TO_LAKE]
 LOAD = OPENING + presses([3400, 3700, 4000, 4300], OK)
 # the timeline's clock reaches this only while the player has control, after the walk: from there it runs
 # every vblank, for the menu (which the control test takes for a scene)
@@ -223,9 +256,12 @@ def scenarios():
         'kaipo': (30000, 500, 13000, LOAD, THREE,
                   {'from': 'mist', 'draw_from': 12900, 'walk': [(4500, KAIPO)], 'end_at': (15, 8)}),
         # from the same memory stick: Kaipo again, then out of the inn to Rosa's sickbed, out of the town and
-        # across the desert to the Underground Waterway, where Tellah joins on the ladder (7,16)
-        'waterway': (90000, 1000, 80000, LOAD + mash(8470, 8650, OK, 24), THREE,
-                     {'from': 'kaipo', 'draw_from': 79900, 'walk': ROSA_WALKS, 'end_at': (7, 16)}),
+        # across the desert to the Underground Waterway, where Tellah joins on the ladder (7,16); on through
+        # the waterway (the save room's camp scene), out to the world map and down the falls into Underground
+        # Lake B1, where Cecil stops in the water at (20,12), short of Octomammoth
+        'waterway': (100000, 2000, 48000, LOAD + mash(8470, 8650, OK, 24), THREE,
+                     {'from': 'kaipo', 'draw_from': 47900, 'walk': LAKE_WALKS, 'flee_from': LAKE_FLEE,
+                      'end_at': (20, 12)}),
         # the collection's second and third games, from the same menu: Interlude's opening (the Lunar
         # Whale's crystal room, "I've found it") to Cecil's room in Baron, where it gives control
         'interlude': (9000, 500, 4500, other_game(1), THREE, {'draw_from': 4200}),
@@ -425,6 +461,8 @@ def run_scenario(ver, name, sc, cli, games, out, interp=False):
                 '--idle', '%X&FF' % MIST[ver], '--settle', '300', '--walker', '%X,%X/%X' % (TILE, STEP, hold_)]
         for t, legs in opt['walk']:
             cmd += ['--walk', '%d:%s' % (t, ','.join(legs))]
+        if opt.get('flee_from'):   # L+R held at the start of each battle: the party runs (a boss is fought after)
+            cmd += ['--hold', '%X:%X/%d@%d' % (BATTLE[ver], L_TRIGGER | R_TRIGGER, FLEE_FOR, opt['flee_from'])]
     if opt.get('end_at'):
         cmd += ['--watch', '%X' % TILE]
     if not opt.get('movies'):
