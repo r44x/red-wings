@@ -4,8 +4,8 @@
    and the constants of pspgu.h (vertex type bits, pixel formats, blend factors, test functions).
 
    A primitive goes: vertex decode -> transform (or screen coordinates as given, "through" mode)
-   -> triangles / sprites in screen space -> per pixel: texture, texture function, alpha test,
-   depth test, blending, write masks -> VRAM. Matrices are 24-bit floats (arg << 8). Pixel
+   -> triangles / sprites in screen space -> per pixel: texture, texture function, colour test,
+   fog, alpha test, stencil and depth tests, blending, logic operation, write masks -> VRAM. Matrices are 24-bit floats (arg << 8). Pixel
    centres are sampled at +0.5, so a sprite from x0 to x1 covers x0 .. x1-1.
 
    Features drawn approximately are logged once each (raster_warn); the deep test treats such a
@@ -30,8 +30,7 @@
 #endif
 
 enum {
-    W_LIGHTING, W_FOG, W_LOGIC_OP, W_STENCIL, W_COLOR_TEST, W_SKINNING, W_MORPH, W_TEX_MAP_MODE,
-    W_DXT, W_TEX_FORMAT, W_FB_OUTSIDE, W_TEX_OUTSIDE, W_POINTS_LINES, W_DEPTH_RANGE,
+    W_LIGHTING, W_STENCIL, W_TEX_MAP_MODE, W_DXT, W_TEX_FORMAT, W_FB_OUTSIDE, W_TEX_OUTSIDE, W_DEPTH_RANGE,
 };
 
 static void raster_warn(raster *r, int kind, const char *what)
@@ -251,6 +250,7 @@ typedef struct {
     float u, v;         /* texture coordinates in texels */
     float c[4];         /* r g b a, 0-255 */
     float s[3];         /* separate specular (LIGHT_MODE 1), added after the texture; 0-255 */
+    float fog;          /* fog: 1 none, 0 all fog colour (see project) */
 } vtx;
 
 typedef struct {
@@ -299,9 +299,11 @@ static void mul43(const float *m, const float *in, float *out)
 typedef struct {
     float pos[3], u, v, c[4];
     float n[3];          /* the normal (0 without one) */
+    float wt[8];         /* skinning weights (0 without them) */
 } raw_vtx;
 
-static void read_raw(raster *r, const vfmt *f, const uint8_t *b, raw_vtx *out)
+/* One copy of a vertex (a morphing vertex has several, one after the other). */
+static void read_one(raster *r, const vfmt *f, const uint8_t *b, raw_vtx *out)
 {
     float pos[3] = {0, 0, 0}, u = 0, v = 0;
     uint32_t col;
@@ -338,6 +340,56 @@ static void read_raw(raster *r, const vfmt *f, const uint8_t *b, raw_vtx *out)
     memcpy(out->pos, pos, sizeof pos);
     out->u = u;
     out->v = v;
+    /* weights as texture coordinates are scaled: 8-bit /128, 16-bit /32768, float as is */
+    memset(out->wt, 0, sizeof out->wt);
+    for (int i = 0; f->wt && i < f->nw; i++)
+        out->wt[i] = f->wt == 1 ? (float)b[f->o_wt + i] / 128.0f
+                   : f->wt == 2 ? (float)rd_u16(b + f->o_wt + 2 * i) / 32768.0f : rd_f(b + f->o_wt + 4 * i);
+}
+
+static void raw_scale_add(raw_vtx *o, const raw_vtx *a, float w)
+{
+    for (int k = 0; k < 3; k++) o->pos[k] += w * a->pos[k];
+    for (int k = 0; k < 3; k++) o->n[k] += w * a->n[k];
+    for (int k = 0; k < 4; k++) o->c[k] += w * a->c[k];
+    for (int k = 0; k < 8; k++) o->wt[k] += w * a->wt[k];
+    o->u += w * a->u;
+    o->v += w * a->v;
+}
+
+/* A vertex as the transform takes it. Morphing (vertex type bits 18-20: n copies of each vertex,
+   one after the other): the copies weighted by MORPH_WEIGHT 0x2C + k (sceGuMorphWeight) and summed,
+   every attribute. Skinning (weights in bits 9-10, their count in 14-16): the position and the
+   normal through each bone matrix (BONE_MATRIX 0x2A/0x2B, sceGuBoneMatrix: 8 matrices of 4x3),
+   weighted by the vertex's weights and summed, before the world matrix. */
+static void read_raw(raster *r, const vfmt *f, const uint8_t *b, raw_vtx *out)
+{
+    read_one(r, f, b, out);
+    if (f->nm > 1) {
+        raw_vtx m, sum;
+        memset(&sum, 0, sizeof sum);
+        raw_scale_add(&sum, out, ge_float(r->reg[0x2C]));
+        for (int k = 1; k < f->nm; k++) {
+            read_one(r, f, b + k * f->size, &m);
+            raw_scale_add(&sum, &m, ge_float(r->reg[0x2C + k]));
+        }
+        *out = sum;
+    }
+    if (f->wt && !f->through) {
+        float pos[3] = {0, 0, 0}, n[3] = {0, 0, 0}, t[3];
+        for (int i = 0; i < f->nw; i++) {
+            float w = out->wt[i];
+            if (w == 0.0f) continue;
+            for (int k = 0; k < 3; k++)
+                t[k] = r->bone[i][k] * out->pos[0] + r->bone[i][3 + k] * out->pos[1] + r->bone[i][6 + k] * out->pos[2] + r->bone[i][9 + k];
+            for (int k = 0; k < 3; k++) pos[k] += w * t[k];
+            for (int k = 0; k < 3; k++)
+                t[k] = r->bone[i][k] * out->n[0] + r->bone[i][3 + k] * out->n[1] + r->bone[i][6 + k] * out->n[2];
+            for (int k = 0; k < 3; k++) n[k] += w * t[k];
+        }
+        memcpy(out->pos, pos, sizeof pos);
+        memcpy(out->n, n, sizeof n);
+    }
 }
 
 static void rgb_of(uint32_t c, float *o)
@@ -461,6 +513,7 @@ static void project(raster *r, const vfmt *f, const raw_vtx *in, int tex_w, int 
     float u = in->u, v = in->v;
     memcpy(out->c, in->c, sizeof out->c);
     out->s[0] = out->s[1] = out->s[2] = 0.0f;
+    out->fog = 1.0f;
     if (f->through) {
         out->x = pos[0];
         out->y = pos[1];
@@ -483,6 +536,46 @@ static void project(raster *r, const vfmt *f, const raw_vtx *in, int tex_w, int 
         out->z = clip[2] / clip[3] * ge_float(r->reg[0x44]) + ge_float(r->reg[0x47]);
         out->u = (u * ge_float(r->reg[0x48]) + ge_float(r->reg[0x4A])) * (float)tex_w;
         out->v = (v * ge_float(r->reg[0x49]) + ge_float(r->reg[0x4B])) * (float)tex_h;
+        /* fog (sceGuFog: FOG1 0xCD = far, FOG2 0xCE = 1 / (far - near), colour 0xCF): the share of
+           the vertex's own colour, (far + z) x FOG2 in view space, where z is negative in front of
+           the eye (the gu's matrices look down -z), clamped to 0-1: 1 at near and closer, 0 at far
+           and beyond. The linear fog those two registers describe; untested against hardware. */
+        if (r->reg[0x1F] & 1) {
+            float fz = (ge_float(r->reg[0xCD]) + vp[2]) * ge_float(r->reg[0xCE]);
+            out->fog = fz < 0.0f ? 0.0f : fz > 1.0f ? 1.0f : fz;
+        }
+        /* texture map modes (sceGuTexMapMode, TEX_MAP_MODE 0xC0 bits 0-1; sceGuTexProjMapMode, bits
+           8-9). Projection (1): the texture matrix (TGEN 0x40/0x41, sceGuSetMatrix(GU_TEXTURE), 4x3)
+           times the model position (0), the texture coordinates (1), the normal normalised (2) or as
+           given (3), divided by its third component. Environment map (2): u and v from the normal in
+           view space against the directions of the two lights TEX_SHADE_MAPPING 0xC1 names (bits 0-1,
+           8-9), each dot product taken from -1..1 to 0..1. The registers are the SDK's; how the
+           hardware scales the result isn't documented, so both still warn (setup). */
+        if ((r->reg[0xC0] & 3) == 1) {
+            float src[3], t[3], q;
+            switch (r->reg[0xC0] >> 8 & 3) {
+            case 0: memcpy(src, pos, sizeof src); break;
+            case 1: src[0] = u; src[1] = v; src[2] = 0.0f; break;
+            case 2: memcpy(src, in->n, sizeof src); norm3(src); break;
+            default: memcpy(src, in->n, sizeof src); break;
+            }
+            mul43(r->tgen, src, t);
+            q = t[2] > 1e-6f || t[2] < -1e-6f ? t[2] : 1.0f;
+            out->u = t[0] / q * (float)tex_w;
+            out->v = t[1] / q * (float)tex_h;
+        } else if ((r->reg[0xC0] & 3) == 2) {
+            float wn[3], vn[3], l[3];
+            int lu = (int)(r->reg[0xC1] & 3), lv = (int)(r->reg[0xC1] >> 8 & 3);
+            rot43(r->world, in->n, wn);
+            rot43(r->view, wn, vn);
+            norm3(vn);
+            for (int k = 0; k < 3; k++) l[k] = ge_float(r->reg[0x63 + 3 * lu + k]);
+            norm3(l);
+            out->u = (1.0f + dot3(vn, l)) * 0.5f * (float)tex_w;
+            for (int k = 0; k < 3; k++) l[k] = ge_float(r->reg[0x63 + 3 * lv + k]);
+            norm3(l);
+            out->v = (1.0f + dot3(vn, l)) * 0.5f * (float)tex_h;
+        }
     }
 }
 
@@ -525,6 +618,13 @@ typedef struct {
     bool ste;                         /* stencil test: the framebuffer's alpha bits are the stencil */
     int sfunc, sref, smask, sbits;    /* test, reference, mask, stencil bits (8, 4, 1, 0) */
     int sop[3];                       /* on stencil fail, depth fail, both pass */
+    bool fog;                         /* fog (vtx.fog), towards fogc */
+    uint32_t fogc;
+    bool ctest;                       /* colour test: (rgb & cmsk) func (cref & cmsk), func NEVER, ALWAYS, EQUAL, NOTEQUAL */
+    int cfunc;
+    uint32_t cref, cmsk;
+    bool lop;                         /* logic operation lopv (pspgu.h GU_CLEAR .. GU_SET) of fragment and framebuffer */
+    int lopv;
     bool flat;
     int s;                            /* 1 for VRAM, the scale for a shadow */
     const uint32_t *pal;              /* the palette as 4- and 8-bit indices see it */
@@ -709,6 +809,33 @@ static int stencil_op(const ctx *x, int op, int st)
 }
 
 /* A fragment that failed the stencil or depth test: only the stencil (alpha) may change. */
+/* sceGuLogicalOp's 16 operations, in pspgu.h's order (GU_CLEAR, GU_AND, GU_AND_REVERSE, GU_COPY,
+   GU_AND_INVERTED, GU_NOOP, GU_XOR, GU_OR, GU_NOR, GU_EQUIV, GU_INVERTED, GU_OR_REVERSE,
+   GU_COPY_INVERTED, GU_OR_INVERTED, GU_NAND, GU_SET), s the fragment and d the framebuffer, the
+   names' usual meaning (REVERSE: s with not d; INVERTED: not s with d). On the 8888 values: a
+   16-bit target keeps the top bits of each, where the same operation was done. */
+static uint32_t logic_op(int op, uint32_t s, uint32_t d)
+{
+    switch (op) {
+    case 0: return 0;
+    case 1: return s & d;
+    case 2: return s & ~d;
+    case 3: return s;
+    case 4: return ~s & d;
+    case 5: return d;
+    case 6: return s ^ d;
+    case 7: return s | d;
+    case 8: return ~(s | d);
+    case 9: return ~(s ^ d);
+    case 10: return ~d;
+    case 11: return s | ~d;
+    case 12: return ~s;
+    case 13: return ~s | d;
+    case 14: return ~(s & d);
+    default: return 0xFFFFFFFFu;
+    }
+}
+
 static void stencil_only(const ctx *x, uint8_t *fp, uint32_t dst, int op, int st)
 {
     int ns = stencil_op(x, op, st);
@@ -722,8 +849,9 @@ static void stencil_only(const ctx *x, uint8_t *fp, uint32_t dst, int op, int st
     if (x->fbbpp == 4) { fp[2] = (uint8_t)(pix >> 16); fp[3] = (uint8_t)(pix >> 24); }
 }
 
-/* One fragment: colour in (0-255), texture coordinates, depth; k as for texel_k. */
-PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, float u, float v, float z, unsigned k)
+/* One fragment: colour in (0-255), texture coordinates, depth, fog (256 none, 0 all fog colour);
+   k as for texel_k. */
+PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, float u, float v, float z, int fg, unsigned k)
 {
     const bool hot = (k & K_HOT) != 0;
     const bool clear = !hot && x->clear, tex = hot || x->tex, dbl = !hot && x->dbl, tcc = hot || x->tcc;
@@ -768,6 +896,14 @@ PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, f
         if (dbl) for (int i = 0; i < 3; i++) col[i] = clamp255(col[i] * 2);
     }
     if (sp) for (int i = 0; i < 3; i++) col[i] = clamp255(col[i] + sp[i]);   /* separate specular, after the texture */
+
+    if (!hot && x->ctest) {   /* the colour test (sceGuColorFunc): on the textured colour, before fog */
+        uint32_t rgb = ((uint32_t)col[0] | (uint32_t)col[1] << 8 | (uint32_t)col[2] << 16) & x->cmsk;
+        uint32_t ref = x->cref & x->cmsk;
+        if (x->cfunc == 0 || (x->cfunc == 2 && rgb != ref) || (x->cfunc == 3 && rgb == ref)) return;
+    }
+    if (!hot && fg < 256)
+        for (int i = 0; i < 3; i++) col[i] = (col[i] * fg + (int)(x->fogc >> (8 * i) & 0xFF) * (256 - fg) + 128) >> 8;
 
     if (atest && !test(x->afunc, col[3] & x->amask, x->aref & x->amask)) return;
 
@@ -826,6 +962,7 @@ PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, f
             out = src;
         }
     }
+    if (!hot && x->lop) out = logic_op(x->lopv, out, dst);
     if (ste) out = (out & 0xFFFFFFu) | wa << 24;
     /* write masks: a set bit keeps the old value */
     if (masks) {
@@ -843,22 +980,29 @@ write:
     x->npix++;
 }
 
-PIXEL_FN void fragment_i(ctx *x, int px, int py, const int *in, const int *sp, float u, float v, float z)
+PIXEL_FN void fragment_i(ctx *x, int px, int py, const int *in, const int *sp, float u, float v, float z, int fg)
 {
-    fragment_k(x, px, py, in, sp, u, v, z, 0);
+    fragment_k(x, px, py, in, sp, u, v, z, fg, 0);
 }
 
-/* One fragment: colour c (0-255 floats), texture coordinates, depth. */
-static void fragment(ctx *x, int px, int py, const float *c, const float *s, float u, float v, float z)
+/* A fog factor (0-1) as fragment_k takes it: 256 when the context has no fog. */
+static int fog_i(const ctx *x, float f)
+{
+    int i = (int)(f * 256.0f + 0.5f);
+    return !x->fog ? 256 : i < 0 ? 0 : i > 256 ? 256 : i;
+}
+
+/* One fragment: colour c (0-255 floats), texture coordinates, depth, fog factor (0-1). */
+static void fragment(ctx *x, int px, int py, const float *c, const float *s, float u, float v, float z, float fog)
 {
     int col[4], sp[3];
     for (int i = 0; i < 4; i++) col[i] = clamp255((int)(c[i] + 0.5f));
     if (!s) {
-        fragment_i(x, px, py, col, NULL, u, v, z);
+        fragment_i(x, px, py, col, NULL, u, v, z, fog_i(x, fog));
         return;
     }
     for (int i = 0; i < 3; i++) sp[i] = clamp255((int)(s[i] + 0.5f));
-    fragment_i(x, px, py, col, sp, u, v, z);
+    fragment_i(x, px, py, col, sp, u, v, z, fog_i(x, fog));
 }
 
 /* ---- primitives in screen space ---- */
@@ -870,7 +1014,8 @@ static void fragment(ctx *x, int px, int py, const float *c, const float *s, flo
 static bool plain_copy(const ctx *x)
 {
     return x->tex && !x->linear && x->tfmt == 3 && !x->tswz && (x->tfx == 0 || x->tfx == 3) && !x->dbl && !x->sep &&
-           !x->atest && !x->ztest && !x->ste && !x->blend && !x->cmask && !x->amaskw && x->fbfmt == 3 && x->fbbpp == 4;
+           !x->atest && !x->ztest && !x->ste && !x->blend && !x->cmask && !x->amaskw && x->fbfmt == 3 && x->fbbpp == 4 &&
+           !x->fog && !x->ctest && !x->lop;
 }
 
 static void sprite_copy(ctx *x, const int *col, int ix0, int ix1, int iy0, int iy1, float x0, float y0, float u0,
@@ -946,10 +1091,11 @@ static void draw_sprite(ctx *x, const vtx *a, const vtx *b)
             sprite_copy(x, col, ix0, ix1, iy0, iy1, x0, y0, u0, v0, du, dv);
             return;
         }
+        int fg = fog_i(x, b->fog);
         for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
             float v = v0 + ((float)py + 0.5f - y0) * dv;
             for (int px = ix0; px <= ix1; px++)
-                fragment_i(x, px, py, col, x->sep ? sp : NULL, u0 + ((float)px + 0.5f - x0) * du, v, b->z);
+                fragment_i(x, px, py, col, x->sep ? sp : NULL, u0 + ((float)px + 0.5f - x0) * du, v, b->z, fg);
         }
     }
 }
@@ -973,8 +1119,9 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
     float minx, maxx, miny, maxy;
     bool cw;
     int ix0, ix1, iy0, iy1;
-    float iw[3], uw[3], vw[3];
+    float iw[3], uw[3], vw[3], fw[3];
     const vtx *v[3] = {v0, v1, v2};
+    const bool fog = !(k & K_HOT) && x->fog;
     if (area == 0.0f || area != area) return;
     cw = area > 0;
     minx = fminf(v0->x, fminf(v1->x, v2->x)); maxx = fmaxf(v0->x, fmaxf(v1->x, v2->x));
@@ -990,6 +1137,7 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
         iw[i] = 1.0f / w;
         uw[i] = v[i]->u * iw[i];
         vw[i] = v[i]->v * iw[i];
+        fw[i] = v[i]->fog * iw[i];
     }
     {
         bool tl0 = top_left(v1, v2, cw), tl1 = top_left(v2, v0, cw), tl2 = top_left(v0, v1, cw);
@@ -1032,7 +1180,7 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
                 float w1 = edge(v2->x, v2->y, v0->x, v0->y, cx, cy) * inv_area;
                 float w2 = 1.0f - w0 - w1;
                 float c[4], sc[3], q, iq, u, vv, z;
-                int ci[4], si[3];
+                int ci[4], si[3], fg;
                 if (w0 < 0 || w1 < 0 || w2 < 0) continue;
                 if ((w0 == 0 && !tl0) || (w1 == 0 && !tl1) || (w2 == 0 && !tl2)) continue;
                 q = w0 * iw[0] + w1 * iw[1] + w2 * iw[2];
@@ -1041,8 +1189,9 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
                 u = (w0 * uw[0] + w1 * uw[1] + w2 * uw[2]) * iq;
                 vv = (w0 * vw[0] + w1 * vw[1] + w2 * vw[2]) * iq;
                 z = w0 * v0->z + w1 * v1->z + w2 * v2->z;
+                fg = fog ? fog_i(x, (w0 * fw[0] + w1 * fw[1] + w2 * fw[2]) * iq) : 256;
                 if (same) {
-                    fragment_k(x, px, py, flat_i, sep ? flat_si : NULL, u, vv, z, k);
+                    fragment_k(x, px, py, flat_i, sep ? flat_si : NULL, u, vv, z, fg, k);
                     continue;
                 }
                 for (int i = 0; i < 4; i++) c[i] = (w0 * cw_[0][i] + w1 * cw_[1][i] + w2 * cw_[2][i]) * iq;
@@ -1051,7 +1200,7 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
                     for (int i = 0; i < 3; i++) sc[i] = (w0 * sw_[0][i] + w1 * sw_[1][i] + w2 * sw_[2][i]) * iq;
                     for (int i = 0; i < 3; i++) si[i] = clamp255((int)(sc[i] + 0.5f));
                 }
-                fragment_k(x, px, py, ci, sep ? si : NULL, u, vv, z, k);
+                fragment_k(x, px, py, ci, sep ? si : NULL, u, vv, z, fg, k);
             }
         }
     }
@@ -1063,6 +1212,7 @@ static bool hot_state(const ctx *x)
 {
     return x->tex && !x->linear && x->tswz && x->tfx == 0 && x->tcc && !x->dbl && x->sep && x->atest && x->ste &&
            !x->ztest && !x->clear && x->fbfmt == 3 && x->fbbpp == 4 && !x->cmask && !x->amaskw && x->blend &&
+           !x->fog && !x->ctest && !x->lop &&
            x->bop == 0 && ((x->bsrc == 2 && x->bdst == 3) || (x->bsrc == 10 && x->bdst == 10)) &&
            ((x->tfmt == 5 && x->tbpp == 8) || (x->tfmt == 4 && x->tbpp == 4));
 }
@@ -1088,7 +1238,7 @@ static void draw_point(ctx *x, const vtx *a)
 {
     int px = (int)floorf(a->x), py = (int)floorf(a->y);
     if (px < x->sx0 || px > x->sx1 || py < x->sy0 || py > x->sy1 || !band_owns(x, py)) return;
-    fragment(x, px, py, a->c, x->sep ? a->s : NULL, a->u, a->v, a->z);
+    fragment(x, px, py, a->c, x->sep ? a->s : NULL, a->u, a->v, a->z, a->fog);
 }
 
 /* LINES (0x01) and LINE_STRIP (0x02): one pixel per step along the longer axis, the last pixel left
@@ -1105,7 +1255,8 @@ static void draw_line(ctx *x, const vtx *a, const vtx *b)
         if (px < x->sx0 || px > x->sx1 || py < x->sy0 || py > x->sy1 || !band_owns(x, py)) continue;
         for (int k = 0; k < 4; k++) c[k] = x->flat ? b->c[k] : a->c[k] + (b->c[k] - a->c[k]) * t;
         for (int k = 0; k < 3; k++) sc[k] = x->flat ? b->s[k] : a->s[k] + (b->s[k] - a->s[k]) * t;
-        fragment(x, px, py, c, x->sep ? sc : NULL, a->u + (b->u - a->u) * t, a->v + (b->v - a->v) * t, a->z + (b->z - a->z) * t);
+        fragment(x, px, py, c, x->sep ? sc : NULL, a->u + (b->u - a->u) * t, a->v + (b->v - a->v) * t, a->z + (b->z - a->z) * t,
+                 a->fog + (b->fog - a->fog) * t);
     }
 }
 
@@ -1193,7 +1344,8 @@ static bool setup(raster *r, ctx *x, const vfmt *f)
         x->tcc = (r->reg[0xC9] >> 8 & 1) != 0;
         x->dbl = (r->reg[0xC9] >> 16 & 1) != 0;
         x->env = r->reg[0xCA];
-        if (r->reg[0xC0] & 3) raster_warn(r, W_TEX_MAP_MODE, "texture projection / environment mapping");
+        if (r->reg[0xC0] & 3)
+            raster_warn(r, W_TEX_MAP_MODE, "texture projection / environment mapping (the scaling is a guess)");
     }
     x->atest = r->reg[0x22] & 1;
     x->afunc = (int)(r->reg[0xDB] & 7);
@@ -1219,12 +1371,15 @@ static bool setup(raster *r, ctx *x, const vfmt *f)
         x->sbits = bits[x->fbfmt];
         for (int i = 0; i < 3; i++) x->sop[i] = (int)(r->reg[0xDD] >> (8 * i) & 7);
     }
-    x->need_dst = x->blend || x->cmask || x->amaskw || x->ste;
-    if (r->reg[0x1F] & 1) raster_warn(r, W_FOG, "fog");
-    if (r->reg[0x28] & 1) raster_warn(r, W_LOGIC_OP, "logic operations");
-    if (r->reg[0x27] & 1) raster_warn(r, W_COLOR_TEST, "the colour test");
-    if (f->wt) raster_warn(r, W_SKINNING, "vertex weights (skinning)");
-    if (f->nm > 1) raster_warn(r, W_MORPH, "vertex morphing");
+    x->fog = !f->through && (r->reg[0x1F] & 1);
+    x->fogc = r->reg[0xCF] & 0xFFFFFF;
+    x->ctest = r->reg[0x27] & 1;
+    x->cfunc = (int)(r->reg[0xD8] & 3);
+    x->cref = r->reg[0xD9] & 0xFFFFFF;
+    x->cmsk = r->reg[0xDA] & 0xFFFFFF;
+    x->lop = r->reg[0x28] & 1;
+    x->lopv = (int)(r->reg[0xE6] & 15);
+    x->need_dst = x->blend || x->cmask || x->amaskw || x->ste || x->lop;
     return true;
 }
 
@@ -2042,8 +2197,6 @@ static void patch(raster *r, uint32_t arg, bool spline)
     if (!ft.tc) ft.tc = 3;   /* textured with the made-up coordinates */
     if (!cp) {
         /* too few points for one patch: nothing to draw */
-    } else if ((r->reg[0x37] & 3) != 0) {
-        raster_warn(r, W_POINTS_LINES, "curved surfaces drawn as lines or points (drawn as nothing yet)");
     } else if (setup(r, &x, &ft)) {
         int tw = x.tex ? x.tw : 1, th = x.tex ? x.th : 1, su = 0, sv = 0;
         bool self = before_prim(r, &x);
@@ -2056,6 +2209,7 @@ static void patch(raster *r, uint32_t arg, bool spline)
                  x.atest, x.ztest, ge_float(r->reg[0x48]), ge_float(r->reg[0x49]), ge_float(r->reg[0x4A]), ge_float(r->reg[0x4B]),
                  cp[0].c[0], cp[0].c[1], cp[0].c[2], cp[0].c[3]);
         bool flip = (r->reg[0x38] & 1) != 0;
+        int pp = (int)(r->reg[0x37] & 3);   /* PATCH_PRIMITIVE (sceGuPatchPrim): 0 triangles, 1 line strips, 2 points */
         patch_sample *au = patch_axis(nu, ds, spline, (int)(arg >> 16 & 3), &su);
         patch_sample *av = patch_axis(nv, dt, spline, (int)(arg >> 18 & 3), &sv);
         vtx *row[2] = {malloc((size_t)su * sizeof(vtx)), malloc((size_t)su * sizeof(vtx))};
@@ -2070,6 +2224,7 @@ static void patch(raster *r, uint32_t arg, bool spline)
                             const raw_vtx *c = &cp[(av[j].base + b) * nu + au[i].base + a];
                             float w = au[i].w[a] * av[j].w[b];
                             for (int k = 0; k < 3; k++) e.pos[k] += w * c->pos[k];
+                            for (int k = 0; k < 3; k++) e.n[k] += w * c->n[k];
                             for (int k = 0; k < 4; k++) e.c[k] += w * c->c[k];
                             e.u += w * c->u;
                             e.v += w * c->v;
@@ -2080,6 +2235,18 @@ static void patch(raster *r, uint32_t arg, bool spline)
                         e.v = av[j].t;
                     }
                     project(r, &f, &e, tw, th, &cur[i]);
+                }
+                if (pp != 0) {
+                    /* points: every sample; lines: the grid, along u in each row and along v
+                       between rows, with the same joins as the triangles */
+                    for (int i = 0; i < su; i++) {
+                        if (pp >= 2) point2(&em, &f, &cur[i]);
+                        else {
+                            if (i > 0 && au[i].join) line2(&em, &f, &cur[i - 1], &cur[i]);
+                            if (j > 0 && av[j].join) line2(&em, &f, &prev[i], &cur[i]);
+                        }
+                    }
+                    continue;
                 }
                 if (!av[j].join) continue;
                 for (int i = 1; i < su; i++) {

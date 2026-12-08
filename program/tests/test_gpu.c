@@ -1,8 +1,9 @@
 /* The GE rasterizer (gpu/raster.c) on hand-built commands and vertices (command numbers and
    argument packing from pspsdk's gu sources and pspgu.h): the stencil test in the framebuffer's
    alpha bits, per-vertex lighting (ambient, diffuse, specular, a reversed normal, separate
-   specular after the texture), and the same picture drawn on one thread and on several. No game
-   data. */
+   specular after the texture), the colour test, logic operations, fog, morphing, skinning, texture
+   projection, curved surfaces as points and lines, and the same picture drawn on one thread and
+   on several. No game data. */
 #include "test.h"
 
 #include "gpu/raster.h"
@@ -189,6 +190,251 @@ static void test_lighting(void)
 }
 
 /* Overlapping translucent triangles all over the screen: one thread and four give the same. */
+/* Identity world, view and projection; the viewport maps -1..1 onto the screen (y up). */
+static void space(raster *r)
+{
+    identity(r, 0x3A, 0x3B, 12);
+    identity(r, 0x3C, 0x3D, 12);
+    identity(r, 0x3E, 0x3F, 16);
+    cmd(r, 0x42, fl(240)); cmd(r, 0x43, fl(-136)); cmd(r, 0x44, fl(0));
+    cmd(r, 0x45, fl(240)); cmd(r, 0x46, fl(136)); cmd(r, 0x47, fl(0));
+    cmd(r, 0x4C, 0); cmd(r, 0x4D, 0);
+    cmd(r, 0x50, 1);
+}
+
+static uint32_t count_drawn(void)
+{
+    uint32_t n = 0;
+    for (int y = 0; y < 272; y++)
+        for (int x = 0; x < 480; x++) n += pixel(x, y) != 0;
+    return n;
+}
+
+/* sceGuColorFunc: (rgb & mask) against (ref & mask); sceGuLogicalOp on the framebuffer's value. */
+static void test_color_test_and_logic(void)
+{
+    raster r;
+    raster_init(&r, p);
+    target(&r);
+    for (int i = 0; i < 512 * 272; i++) fb()[i] = 0x00102030u;
+    cmd(&r, 0x27, 1);
+    cmd(&r, 0xD8, 2);                                  /* EQUAL */
+    cmd(&r, 0xD9, 0x0000FF);                           /* red */
+    cmd(&r, 0xDA, 0xFFFFFF);
+    sprite(&r, 0, 0, 10, 10, 0xFF0000FFu);
+    sprite(&r, 10, 0, 20, 10, 0xFF00FF00u);
+    raster_lists_done(&r);
+    CHECK(pixel(5, 5) == 0xFF0000FFu);                 /* red: passes */
+    CHECK(pixel(15, 5) == 0x00102030u);                /* green: fails, kept */
+    cmd(&r, 0xD8, 3);                                  /* NOTEQUAL */
+    sprite(&r, 20, 0, 30, 10, 0xFF0000FFu);
+    sprite(&r, 30, 0, 40, 10, 0xFF00FF00u);
+    raster_lists_done(&r);
+    CHECK(pixel(25, 5) == 0x00102030u);
+    CHECK(pixel(35, 5) == 0xFF00FF00u);
+    cmd(&r, 0xD8, 2);
+    cmd(&r, 0xD9, 0x0000F0); cmd(&r, 0xDA, 0x0000F0);  /* only the red's top four bits count */
+    sprite(&r, 40, 0, 50, 10, 0xFF00FFF8u);
+    raster_lists_done(&r);
+    CHECK(pixel(45, 5) == 0xFF00FFF8u);
+    cmd(&r, 0xD8, 0);                                  /* NEVER */
+    sprite(&r, 50, 0, 60, 10, 0xFF0000FFu);
+    raster_lists_done(&r);
+    CHECK(pixel(55, 5) == 0x00102030u);
+    cmd(&r, 0x27, 0);
+
+    cmd(&r, 0x28, 1);
+    cmd(&r, 0xE6, 6);                                  /* XOR */
+    sprite(&r, 0, 20, 10, 30, 0xFF0000FFu);
+    cmd(&r, 0xE6, 0);                                  /* CLEAR */
+    sprite(&r, 10, 20, 20, 30, 0xFF0000FFu);
+    cmd(&r, 0xE6, 10);                                 /* INVERTED: not the framebuffer */
+    sprite(&r, 20, 20, 30, 30, 0xFF0000FFu);
+    cmd(&r, 0xE6, 12);                                 /* COPY_INVERTED: not the fragment */
+    sprite(&r, 30, 20, 40, 30, 0xFF0000FFu);
+    cmd(&r, 0xE6, 2);                                  /* AND_REVERSE: fragment and not framebuffer */
+    sprite(&r, 40, 20, 50, 30, 0xFF0000FFu);
+    raster_lists_done(&r);
+    CHECK(pixel(5, 25) == 0xFF1020CFu);
+    CHECK(pixel(15, 25) == 0);
+    CHECK(pixel(25, 25) == 0xFFEFDFCFu);
+    CHECK(pixel(35, 25) == 0x00FFFF00u);
+    CHECK(pixel(45, 25) == 0xFF0000CFu);
+    cmd(&r, 0x28, 0);
+    raster_free(&r);
+}
+
+/* A triangle over the centre with colour 8888 and float positions (16 bytes a vertex) at z. */
+static void put_tri(uint8_t *v, int stride, int at, float dx, float z, uint32_t abgr)
+{
+    static const float pos[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.0f, 0.5f}};
+    for (int i = 0; i < 3; i++) {
+        uint8_t *e = v + stride * i + at;
+        put32(e, abgr);
+        putf(e + 4, pos[i][0] + dx); putf(e + 8, pos[i][1]); putf(e + 12, z);
+    }
+}
+
+/* sceGuFog(near, far, colour): the vertex's colour share (far + z) / (far - near) in view space. */
+static void test_fog(void)
+{
+    raster r;
+    uint8_t *v = psp_ptr(p, VERTS, 48);
+    raster_init(&r, p);
+    target(&r);
+    space(&r);
+    put_tri(v, 16, 0, 0, 0, 0xFFFFFFFFu);
+    cmd(&r, 0x1F, 1);
+    cmd(&r, 0xCD, fl(1.0f));                           /* far 1 */
+    cmd(&r, 0xCE, fl(0.5f));                           /* 1 / (far - near), near -1: z 0 is halfway */
+    cmd(&r, 0xCF, 0x0000FF);                           /* red fog */
+    cmd(&r, 0x12, 7u << 2 | 3u << 7);
+    memset(fb(), 0, 512 * 272 * 4);
+    r.vaddr = VERTS;
+    cmd(&r, 0x04, 3u << 16 | 3);
+    raster_lists_done(&r);
+    CHECK(pixel(240, 136) == 0xFF8080FFu);             /* half white, half red; alpha untouched */
+    cmd(&r, 0xCD, fl(4.0f));                           /* well before the fog: none */
+    memset(fb(), 0, 512 * 272 * 4);
+    r.vaddr = VERTS;
+    cmd(&r, 0x04, 3u << 16 | 3);
+    raster_lists_done(&r);
+    CHECK(pixel(240, 136) == 0xFFFFFFFFu);
+    cmd(&r, 0xCD, fl(-1.0f));                          /* beyond far: all fog */
+    memset(fb(), 0, 512 * 272 * 4);
+    r.vaddr = VERTS;
+    cmd(&r, 0x04, 3u << 16 | 3);
+    raster_lists_done(&r);
+    CHECK(pixel(240, 136) == 0xFF0000FFu);
+    cmd(&r, 0x1F, 0);
+    raster_free(&r);
+}
+
+/* Morphing: two copies of each vertex weighted by MORPH_WEIGHT 0x2C/0x2D. Skinning: positions
+   through BONE_MATRIX 0x2A/0x2B, weighted. */
+static void test_morph_and_skinning(void)
+{
+    raster r;
+    uint8_t *v = psp_ptr(p, VERTS, 96);
+    raster_init(&r, p);
+    target(&r);
+    space(&r);
+    /* copy 0 red at the centre, copy 1 blue moved off the screen's centre */
+    put_tri(v, 32, 0, 0, 0, 0xFF0000FFu);
+    put_tri(v, 32, 16, 3, 0, 0xFFFF0000u);
+    cmd(&r, 0x12, 7u << 2 | 3u << 7 | 1u << 18);
+    cmd(&r, 0x2C, fl(1)); cmd(&r, 0x2D, fl(0));
+    memset(fb(), 0, 512 * 272 * 4);
+    r.vaddr = VERTS;
+    cmd(&r, 0x04, 3u << 16 | 3);
+    raster_lists_done(&r);
+    CHECK(pixel(240, 136) == 0xFF0000FFu);
+    cmd(&r, 0x2C, fl(0)); cmd(&r, 0x2D, fl(1));
+    memset(fb(), 0, 512 * 272 * 4);
+    r.vaddr = VERTS;
+    cmd(&r, 0x04, 3u << 16 | 3);
+    raster_lists_done(&r);
+    CHECK(pixel(240, 136) == 0);                       /* copy 1 alone: away from the centre */
+    put_tri(v, 32, 16, 0, 0, 0xFFFF0000u);
+    cmd(&r, 0x2C, fl(0.5f)); cmd(&r, 0x2D, fl(0.5f));
+    memset(fb(), 0, 512 * 272 * 4);
+    r.vaddr = VERTS;
+    cmd(&r, 0x04, 3u << 16 | 3);
+    raster_lists_done(&r);
+    CHECK(pixel(240, 136) == 0xFF800080u);             /* the colours blended too */
+
+    /* two float weights 0.5 each; bone 0 moves by +4 in x, bone 1 not at all: +2 in all, bringing
+       a triangle drawn at x - 2 back over the centre */
+    {
+        static const float bones[2][12] = {{1, 0, 0, 0, 1, 0, 0, 0, 1, 4, 0, 0}, {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0}};
+        cmd(&r, 0x2A, 0);
+        for (int b = 0; b < 2; b++)
+            for (int i = 0; i < 12; i++) cmd(&r, 0x2B, fl(bones[b][i]));
+        for (int i = 0; i < 3; i++) { putf(v + 24 * i, 0.5f); putf(v + 24 * i + 4, 0.5f); }
+        put_tri(v, 24, 8, -2, 0, 0xFF00FF00u);
+        cmd(&r, 0x12, 3u << 9 | 1u << 14 | 7u << 2 | 3u << 7);
+        memset(fb(), 0, 512 * 272 * 4);
+        r.vaddr = VERTS;
+        cmd(&r, 0x04, 3u << 16 | 3);
+        raster_lists_done(&r);
+        CHECK(pixel(240, 136) == 0xFF00FF00u);
+        CHECK(pixel(30, 136) == 0);                    /* not where the vertices alone put it */
+    }
+    raster_free(&r);
+}
+
+/* sceGuTexMapMode(GU_TEXTURE_MATRIX) with GU_UV: the texture matrix on (u, v, 0), divided by its
+   third component. A 4x4 texture, red on the left half and green on the right. */
+static void test_tex_projection(void)
+{
+    raster r;
+    uint8_t *v = psp_ptr(p, VERTS, 72);
+    uint8_t *tex = psp_ptr(p, TEX, 64);
+    static const float pos[3][2] = {{-0.5f, -0.5f}, {0.5f, -0.5f}, {0.0f, 0.5f}};
+    static const float tm[12] = {1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 2};
+    raster_init(&r, p);
+    target(&r);
+    space(&r);
+    for (int i = 0; i < 16; i++) put32(tex + 4 * i, (i & 3) < 2 ? 0xFF0000FFu : 0xFF00FF00u);
+    for (int i = 0; i < 3; i++) {
+        putf(v + 20 * i, 0.75f); putf(v + 20 * i + 4, 0.5f);
+        putf(v + 20 * i + 8, pos[i][0]); putf(v + 20 * i + 12, pos[i][1]); putf(v + 20 * i + 16, 0);
+    }
+    cmd(&r, 0x1E, 1);
+    cmd(&r, 0xA0, TEX & 0xFFFFFF); cmd(&r, 0xA8, 4 | (TEX >> 24) << 16);
+    cmd(&r, 0xB8, 2 | 2u << 8); cmd(&r, 0xC3, 3); cmd(&r, 0xC2, 0); cmd(&r, 0xC9, 3 | 1u << 8);   /* replace, RGBA */
+    cmd(&r, 0x48, fl(1)); cmd(&r, 0x49, fl(1)); cmd(&r, 0x4A, fl(0)); cmd(&r, 0x4B, fl(0));
+    cmd(&r, 0x12, 3u | 3u << 7);
+    memset(fb(), 0, 512 * 272 * 4);
+    r.vaddr = VERTS;
+    cmd(&r, 0x04, 3u << 16 | 3);
+    raster_lists_done(&r);
+    CHECK(pixel(240, 136) == 0xFF00FF00u);             /* u 0.75: green */
+    cmd(&r, 0x40, 0);
+    for (int i = 0; i < 12; i++) cmd(&r, 0x41, fl(tm[i]));
+    cmd(&r, 0xC0, 1 | 1u << 8);                        /* projection, from the texture coordinates */
+    memset(fb(), 0, 512 * 272 * 4);
+    r.vaddr = VERTS;
+    cmd(&r, 0x04, 3u << 16 | 3);
+    raster_lists_done(&r);
+    CHECK(pixel(240, 136) == 0xFF0000FFu);             /* u 0.75 / 2: red */
+    cmd(&r, 0xC0, 0);
+    cmd(&r, 0x1E, 0);
+    raster_free(&r);
+}
+
+/* A flat 4x4 Bezier patch over the screen's centre, drawn as triangles, lines (PATCH_PRIMITIVE
+   1) and points (2): filled, a grid, and the samples alone. */
+static void test_patch_prims(void)
+{
+    raster r;
+    uint32_t n[3];
+    uint8_t *v = psp_ptr(p, VERTS, 16 * 16);
+    raster_init(&r, p);
+    target(&r);
+    space(&r);
+    for (int j = 0; j < 4; j++)
+        for (int i = 0; i < 4; i++) {
+            uint8_t *e = v + 16 * (j * 4 + i);
+            put32(e, 0xFFFFFFFFu);
+            putf(e + 4, -0.5f + (float)i / 3.0f); putf(e + 8, -0.5f + (float)j / 3.0f); putf(e + 12, 0);
+        }
+    cmd(&r, 0x12, 7u << 2 | 3u << 7);
+    cmd(&r, 0x36, 4 | 4u << 8);                        /* 4 divisions each way: 5x5 samples */
+    for (int k = 0; k < 3; k++) {
+        cmd(&r, 0x37, (uint32_t)k);
+        memset(fb(), 0, 512 * 272 * 4);
+        r.vaddr = VERTS;
+        cmd(&r, 0x05, 4 | 4u << 8);
+        raster_lists_done(&r);
+        n[k] = count_drawn();
+    }
+    CHECK(n[0] > 30000);                               /* 240 x 136, filled */
+    CHECK(n[1] > 1000 && n[1] < 5000);                 /* 10 lines of about 240 or 136 pixels */
+    CHECK(n[2] >= 16 && n[2] <= 25);                   /* the 25 samples (some may share a pixel) */
+    raster_free(&r);
+}
+
 static void test_threads(void)
 {
     static uint32_t one[512 * 272];
@@ -230,6 +476,11 @@ int main(void)
     if (!p) return 1;
     test_stencil();
     test_lighting();
+    test_color_test_and_logic();
+    test_fog();
+    test_morph_and_skinning();
+    test_tex_projection();
+    test_patch_prims();
     test_threads();
     psp_destroy(p);
     TEST_DONE();
