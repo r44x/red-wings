@@ -44,6 +44,9 @@ static uint32_t pixel(int x, int y)
     return v;
 }
 
+/* The colour alone: the target's alpha is its stencil, kept by draws with the stencil test off. */
+static uint32_t rgb(int x, int y) { return pixel(x, y) & 0xFFFFFFu; }
+
 static void put16(uint8_t *b, int v) { b[0] = (uint8_t)v; b[1] = (uint8_t)(v >> 8); }
 static void put32(uint8_t *b, uint32_t v) { memcpy(b, &v, 4); }
 static void putf(uint8_t *b, float f) { memcpy(b, &f, 4); }
@@ -78,11 +81,11 @@ static void test_stencil(void)
     sprite(&r, 0, 0, 480, 272, 0x800000FFu);
     raster_lists_done(&r);
     CHECK(pixel(300, 100) == 0x02102030u);
-    /* without the test the fragment's alpha is written */
+    /* without the test the target's alpha (its stencil, 0xF4 here) is kept: the colour alone is written */
     cmd(&r, 0x24, 0);
     sprite(&r, 0, 0, 10, 10, 0x8000FF00u);
     raster_lists_done(&r);
-    CHECK(pixel(5, 5) == 0x8000FF00u);
+    CHECK(pixel(5, 5) == 0xF400FF00u);
     /* a 5551 target has a 1-bit stencil: INVERT flips it */
     cmd(&r, 0xD2, 1);
     memset(fb(), 0, 512 * 4);
@@ -146,16 +149,22 @@ static void test_lighting(void)
     cmd(&r, 0x56, 0xFFFFFF);                           /* material diffuse */
     cmd(&r, 0x57, 0xFFFFFF);                           /* material specular */
     cmd(&r, 0x5B, fl(0));                              /* specular power 0: N.H^0 = 1 */
-    CHECK(lit(&r, false, 0u << 8 | 0) == 0xFFA0A0A0u);   /* directional, ambient and diffuse: 0x20 + 0x80 */
-    CHECK(lit(&r, true, 0u << 8 | 0) == 0xFF202020u);    /* the normal reversed: ambient alone */
-    CHECK(lit(&r, false, 0u << 8 | 1) == 0xFFE0E0E0u);   /* diffuse and specular: + 0x40 */
+    CHECK((lit(&r, false, 0u << 8 | 0) & 0xFFFFFFu) == 0xA0A0A0u);   /* directional, ambient and diffuse: 0x20 + 0x80 */
+    CHECK((lit(&r, true, 0u << 8 | 0) & 0xFFFFFFu) == 0x202020u);    /* the normal reversed: ambient alone */
+    CHECK((lit(&r, false, 0u << 8 | 1) & 0xFFFFFFu) == 0xE0E0E0u);   /* diffuse and specular: + 0x40 */
     /* the light's own ambient colour counts only for kind 0 (ambient and diffuse) */
     cmd(&r, 0x8F, 0x404040);
-    CHECK(lit(&r, false, 0u << 8 | 0) == 0xFFE0E0E0u);   /* 0x20 + 0x40 + 0x80 */
-    CHECK(lit(&r, false, 0u << 8 | 1) == 0xFFE0E0E0u);   /* diffuse and specular: no ambient, + 0x40 specular */
+    CHECK((lit(&r, false, 0u << 8 | 0) & 0xFFFFFFu) == 0xE0E0E0u);   /* 0x20 + 0x40 + 0x80 */
+    CHECK((lit(&r, false, 0u << 8 | 1) & 0xFFFFFFu) == 0xE0E0E0u);   /* diffuse and specular: no ambient, + 0x40 specular */
     cmd(&r, 0x8F, 0);
     cmd(&r, 0x58, 0x80);
-    CHECK(lit(&r, false, 0u << 8 | 0) >> 24 == 0x80);    /* alpha: the material's */
+    cmd(&r, 0x21, 1);                                  /* blending: alpha, 1 - alpha, over black */
+    cmd(&r, 0xDF, 2 | 3u << 4);
+    {
+        uint32_t red = lit(&r, false, 0u << 8 | 0) & 0xFF;   /* the material's alpha 0x80: about half of 0xA0 */
+        CHECK(red > 0x48 && red < 0x58);
+    }
+    cmd(&r, 0x21, 0);
     cmd(&r, 0x58, 0xFF);
     /* separate specular (LIGHT_MODE 1) on a textured triangle: the lit colour 0xA0 modulated by a
        grey 0x80 texture (0x50), then the specular 0x40 added after it (0x90); added before the
@@ -224,19 +233,19 @@ static void test_color_test_and_logic(void)
     sprite(&r, 0, 0, 10, 10, 0xFF0000FFu);
     sprite(&r, 10, 0, 20, 10, 0xFF00FF00u);
     raster_lists_done(&r);
-    CHECK(pixel(5, 5) == 0xFF0000FFu);                 /* red: passes */
+    CHECK(rgb(5, 5) == 0x0000FFu);                 /* red: passes */
     CHECK(pixel(15, 5) == 0x00102030u);                /* green: fails, kept */
     cmd(&r, 0xD8, 3);                                  /* NOTEQUAL */
     sprite(&r, 20, 0, 30, 10, 0xFF0000FFu);
     sprite(&r, 30, 0, 40, 10, 0xFF00FF00u);
     raster_lists_done(&r);
     CHECK(pixel(25, 5) == 0x00102030u);
-    CHECK(pixel(35, 5) == 0xFF00FF00u);
+    CHECK(rgb(35, 5) == 0x00FF00u);
     cmd(&r, 0xD8, 2);
     cmd(&r, 0xD9, 0x0000F0); cmd(&r, 0xDA, 0x0000F0);  /* only the red's top four bits count */
     sprite(&r, 40, 0, 50, 10, 0xFF00FFF8u);
     raster_lists_done(&r);
-    CHECK(pixel(45, 5) == 0xFF00FFF8u);
+    CHECK(rgb(45, 5) == 0x00FFF8u);
     cmd(&r, 0xD8, 0);                                  /* NEVER */
     sprite(&r, 50, 0, 60, 10, 0xFF0000FFu);
     raster_lists_done(&r);
@@ -255,11 +264,11 @@ static void test_color_test_and_logic(void)
     cmd(&r, 0xE6, 2);                                  /* AND_REVERSE: fragment and not framebuffer */
     sprite(&r, 40, 20, 50, 30, 0xFF0000FFu);
     raster_lists_done(&r);
-    CHECK(pixel(5, 25) == 0xFF1020CFu);
+    CHECK(rgb(5, 25) == 0x1020CFu);
     CHECK(pixel(15, 25) == 0);
-    CHECK(pixel(25, 25) == 0xFFEFDFCFu);
+    CHECK(rgb(25, 25) == 0xEFDFCFu);
     CHECK(pixel(35, 25) == 0x00FFFF00u);
-    CHECK(pixel(45, 25) == 0xFF0000CFu);
+    CHECK(rgb(45, 25) == 0x0000CFu);
     cmd(&r, 0x28, 0);
     raster_free(&r);
 }
@@ -293,19 +302,19 @@ static void test_fog(void)
     r.vaddr = VERTS;
     cmd(&r, 0x04, 3u << 16 | 3);
     raster_lists_done(&r);
-    CHECK(pixel(240, 136) == 0xFF8080FFu);             /* half white, half red; alpha untouched */
+    CHECK(rgb(240, 136) == 0x8080FFu);             /* half white, half red; alpha untouched */
     cmd(&r, 0xCD, fl(4.0f));                           /* well before the fog: none */
     memset(fb(), 0, 512 * 272 * 4);
     r.vaddr = VERTS;
     cmd(&r, 0x04, 3u << 16 | 3);
     raster_lists_done(&r);
-    CHECK(pixel(240, 136) == 0xFFFFFFFFu);
+    CHECK(rgb(240, 136) == 0xFFFFFFu);
     cmd(&r, 0xCD, fl(-1.0f));                          /* beyond far: all fog */
     memset(fb(), 0, 512 * 272 * 4);
     r.vaddr = VERTS;
     cmd(&r, 0x04, 3u << 16 | 3);
     raster_lists_done(&r);
-    CHECK(pixel(240, 136) == 0xFF0000FFu);
+    CHECK(rgb(240, 136) == 0x0000FFu);
     cmd(&r, 0x1F, 0);
     raster_free(&r);
 }
@@ -328,7 +337,7 @@ static void test_morph_and_skinning(void)
     r.vaddr = VERTS;
     cmd(&r, 0x04, 3u << 16 | 3);
     raster_lists_done(&r);
-    CHECK(pixel(240, 136) == 0xFF0000FFu);
+    CHECK(rgb(240, 136) == 0x0000FFu);
     cmd(&r, 0x2C, fl(0)); cmd(&r, 0x2D, fl(1));
     memset(fb(), 0, 512 * 272 * 4);
     r.vaddr = VERTS;
@@ -341,7 +350,7 @@ static void test_morph_and_skinning(void)
     r.vaddr = VERTS;
     cmd(&r, 0x04, 3u << 16 | 3);
     raster_lists_done(&r);
-    CHECK(pixel(240, 136) == 0xFF800080u);             /* the colours blended too */
+    CHECK(rgb(240, 136) == 0x800080u);             /* the colours blended too */
 
     /* two float weights 0.5 each; bone 0 moves by +4 in x, bone 1 not at all: +2 in all, bringing
        a triangle drawn at x - 2 back over the centre */
@@ -357,7 +366,7 @@ static void test_morph_and_skinning(void)
         r.vaddr = VERTS;
         cmd(&r, 0x04, 3u << 16 | 3);
         raster_lists_done(&r);
-        CHECK(pixel(240, 136) == 0xFF00FF00u);
+        CHECK(rgb(240, 136) == 0x00FF00u);
         CHECK(pixel(30, 136) == 0);                    /* not where the vertices alone put it */
     }
     raster_free(&r);
@@ -389,7 +398,7 @@ static void test_tex_projection(void)
     r.vaddr = VERTS;
     cmd(&r, 0x04, 3u << 16 | 3);
     raster_lists_done(&r);
-    CHECK(pixel(240, 136) == 0xFF00FF00u);             /* u 0.75: green */
+    CHECK(rgb(240, 136) == 0x00FF00u);             /* u 0.75: green */
     cmd(&r, 0x40, 0);
     for (int i = 0; i < 12; i++) cmd(&r, 0x41, fl(tm[i]));
     cmd(&r, 0xC0, 1 | 1u << 8);                        /* projection, from the texture coordinates */
@@ -397,7 +406,7 @@ static void test_tex_projection(void)
     r.vaddr = VERTS;
     cmd(&r, 0x04, 3u << 16 | 3);
     raster_lists_done(&r);
-    CHECK(pixel(240, 136) == 0xFF0000FFu);             /* u 0.75 / 2: red */
+    CHECK(rgb(240, 136) == 0x0000FFu);             /* u 0.75 / 2: red */
     cmd(&r, 0xC0, 0);
     cmd(&r, 0x1E, 0);
     raster_free(&r);
