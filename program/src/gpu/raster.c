@@ -1417,6 +1417,27 @@ PIXEL_FN void tri_pixel(ctx *x, int px, int py, float w0, float w1, float w2, fl
     fragment_k(x, px, py, ci, sep ? si : NULL, u, vv, z, fg, k);
 }
 
+/* floorf and ceilf to int without the library calls (MSVC calls them, and the battle effects set up
+   150,000 triangles a vblank, 2026-12-09); the same for every float in int's range. */
+static inline int floor_i(float f)
+{
+    int i;
+    if (!(f > -2.0e9f && f < 2.0e9f)) return (int)floorf(f);
+    i = (int)f;
+    return (float)i > f ? i - 1 : i;
+}
+
+static inline int ceil_i(float f)
+{
+    int i;
+    if (!(f > -2.0e9f && f < 2.0e9f)) return (int)ceilf(f);
+    i = (int)f;
+    return (float)i < f ? i + 1 : i;
+}
+
+static inline float min3f(float a, float b, float c) { float m = a < b ? a : b; return c < m ? c : m; }
+static inline float max3f(float a, float b, float c) { float m = a > b ? a : b; return c > m ? c : m; }
+
 PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, unsigned k)
 {
     const bool sep = (k & K_HOT) || x->sep;
@@ -1427,12 +1448,12 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
     float iw[3], uw[3], vw[3], fw[3];
     const vtx *v[3] = {v0, v1, v2};
     const bool fog = !(k & K_HOT) && x->fog;
-    if (area == 0.0f || area != area) return;
+    if (area == 0.0f || area != area) return;   /* (a NaN coordinate makes the area NaN) */
     cw = area > 0;
-    minx = fminf(v0->x, fminf(v1->x, v2->x)); maxx = fmaxf(v0->x, fmaxf(v1->x, v2->x));
-    miny = fminf(v0->y, fminf(v1->y, v2->y)); maxy = fmaxf(v0->y, fmaxf(v1->y, v2->y));
-    ix0 = (int)floorf(minx); ix1 = (int)ceilf(maxx);
-    iy0 = (int)floorf(miny); iy1 = (int)ceilf(maxy);
+    minx = min3f(v0->x, v1->x, v2->x); maxx = max3f(v0->x, v1->x, v2->x);
+    miny = min3f(v0->y, v1->y, v2->y); maxy = max3f(v0->y, v1->y, v2->y);
+    ix0 = floor_i(minx); ix1 = ceil_i(maxx);
+    iy0 = floor_i(miny); iy1 = ceil_i(maxy);
     if (ix0 < x->sx0) ix0 = x->sx0;
     if (iy0 < x->sy0) iy0 = x->sy0;
     if (ix1 > x->sx1) ix1 = x->sx1;
@@ -1884,8 +1905,13 @@ static bool setup(raster *r, ctx *x, const vfmt *f)
         x->clutshift = (int)(r->reg[0xC5] >> 2 & 31);
         x->clutmask = (int)(r->reg[0xC5] >> 8 & 0xFF);
         x->clutstart = (int)(r->reg[0xC5] >> 16 & 31);
-        if (x->tex && (x->tfmt == 4 || x->tfmt == 5) && (!r->pal_ok || r->pal_key != r->reg[0xC5])) {
-            for (uint32_t i = 0; i < 256; i++) r->pal[i] = clut_color(x, i);   /* until the next CLUT_LOAD or format */
+        /* 4-bit indices read only the first 16 entries: the battle effects change palettes on almost
+           every primitive, and decoding 256 entries each time cost 10% of a scene (2026-12-09) */
+        if (x->tex && (x->tfmt == 4 || x->tfmt == 5) &&
+            (!r->pal_ok || r->pal_key != r->reg[0xC5] || r->pal_n < (x->tfmt == 4 ? 16 : 256))) {
+            int need = x->tfmt == 4 ? 16 : 256;
+            for (int i = 0; i < need; i++) r->pal[i] = clut_color(x, (uint32_t)i);   /* until the next CLUT_LOAD or format */
+            r->pal_n = need;
             r->pal_key = r->reg[0xC5];
             r->pal_ok = true;
             r->clut_ver++;
@@ -2193,16 +2219,25 @@ typedef struct raster_mt {
     target rd[MT_TARGETS];   /* VRAM queued primitives read as textures (w unused) */
     int nrd;
     int job_from;            /* the first job run_jobs draws */
+    int *band_at, *band_jobs;   /* each band's jobs, in order: band_jobs[band_at[b] .. band_at[b + 1]) */
+    int cband_at, cband_jobs;
+    bool listed;                /* this flush's bands are listed (list_bands) */
+    void (*task)(void *arg, int i);   /* mt_run: work items handed out instead of bands (NULL: bands) */
+    void *task_arg;
+    int task_n, task_next;
 } raster_mt;
 
 static void run_jobs(raster_mt *mt, int band_i, int band_n, uint64_t *npix)
 {
     ctx x;
     int cur = -1;
+    bool listed = band_n > 1 && mt->listed;
+    int k0 = listed ? mt->band_at[band_i] : mt->job_from, k1 = listed ? mt->band_at[band_i + 1] : mt->njob;
     memset(&x, 0, sizeof x);
-    for (int i = mt->job_from; i < mt->njob; i++) {
+    for (int k = k0; k < k1; k++) {
+        int i = listed ? mt->band_jobs[k] : k;
         const job *j = &mt->jobs[i];
-        if (band_n > 1 && (j->y1 < band_i << BAND_SHIFT || j->y0 >= (band_i + 1) << BAND_SHIFT)) continue;
+        if (band_n > 1 && !listed && (j->y1 < band_i << BAND_SHIFT || j->y0 >= (band_i + 1) << BAND_SHIFT)) continue;
         if (j->cx != cur) {
             *npix += x.npix;
             cur = j->cx;
@@ -2255,7 +2290,18 @@ static void mt_worker(void *arg)
         seen = mt->gen;
         bands = mt->bands;
         rw_mutex_unlock(&mt->m);
-        draw_bands(mt, bands, &mt->npix[me + 1]);
+        if (mt->task) {
+            for (;;) {
+                int i;
+                rw_mutex_lock(&mt->m);
+                i = mt->task_next++;
+                rw_mutex_unlock(&mt->m);
+                if (i >= mt->task_n) break;
+                mt->task(mt->task_arg, i);
+            }
+        } else {
+            draw_bands(mt, bands, &mt->npix[me + 1]);
+        }
         rw_mutex_lock(&mt->m);
         if (--mt->left == 0) rw_cond_signal(&mt->done);
         rw_mutex_unlock(&mt->m);
@@ -2300,6 +2346,48 @@ static raster_mt *mt_get(raster *r)
     return mt->n > 1 ? mt : NULL;
 }
 
+/* Lists each band's jobs from to to, in order (a job is in the bands its rows y0-y1 reach): each
+   thread then reads only its band's jobs, not the whole queue per band. The battle effects queue up
+   to 32768 small triangles at a time, and 34 bands each scanning all of them cost more than the
+   drawing (2026-12-09). False without memory: run_jobs then scans. */
+static bool list_bands(raster_mt *mt, int from, int to, int bands)
+{
+    int total = 0;
+    if (mt->cband_at < bands + 1) {
+        int *n = realloc(mt->band_at, (size_t)(bands + 1) * sizeof *n);
+        if (!n) return false;
+        mt->band_at = n;
+        mt->cband_at = bands + 1;
+    }
+    for (int b = 0; b <= bands; b++) mt->band_at[b] = 0;
+    for (int i = from; i < to; i++) {
+        const job *j = &mt->jobs[i];
+        int b0 = j->y0 < 0 ? 0 : j->y0 >> BAND_SHIFT, b1 = j->y1 < 0 ? -1 : j->y1 >> BAND_SHIFT;
+        if (b1 > bands - 1) b1 = bands - 1;
+        for (int b = b0; b <= b1; b++) mt->band_at[b + 1]++;
+    }
+    for (int b = 0; b < bands; b++) {
+        int c = mt->band_at[b + 1];
+        mt->band_at[b + 1] = total += c;
+    }
+    if (total > mt->cband_jobs) {
+        int c = total > 2 * mt->cband_jobs ? total : 2 * mt->cband_jobs;
+        int *n = realloc(mt->band_jobs, (size_t)c * sizeof *n);
+        if (!n) return false;
+        mt->band_jobs = n;
+        mt->cband_jobs = c;
+    }
+    for (int i = from; i < to; i++) {
+        const job *j = &mt->jobs[i];
+        int b0 = j->y0 < 0 ? 0 : j->y0 >> BAND_SHIFT, b1 = j->y1 < 0 ? -1 : j->y1 >> BAND_SHIFT;
+        if (b1 > bands - 1) b1 = bands - 1;
+        for (int b = b0; b <= b1; b++) mt->band_jobs[mt->band_at[b]++] = i;
+    }
+    for (int b = bands; b > 0; b--) mt->band_at[b] = mt->band_at[b - 1];   /* (back to starts) */
+    mt->band_at[0] = 0;
+    return true;
+}
+
 /* Draws queued jobs from to to: on every thread, or (alone) here only. The queue stays. */
 static void flush_jobs(raster *r, int from, int to, bool alone)
 {
@@ -2311,6 +2399,7 @@ static void flush_jobs(raster *r, int from, int to, bool alone)
     bands = alone || mt->n <= 1 ? 1 : (mt->maxrow >> BAND_SHIFT) + 1;
     for (int i = 0; i < RASTER_THREADS; i++) mt->npix[i] = 0;
     if (bands > 1) {
+        mt->listed = list_bands(mt, from, to, bands);
         rw_mutex_lock(&mt->m);
         mt->bands = bands;
         mt->next_band = 0;
@@ -2326,10 +2415,44 @@ static void flush_jobs(raster *r, int from, int to, bool alone)
         rw_mutex_lock(&mt->m);
         while (mt->left > 0) rw_cond_wait(&mt->done, &mt->m);
         rw_mutex_unlock(&mt->m);
+        mt->listed = false;
     }
     for (int i = 0; i < RASTER_THREADS; i++) r->pixels += mt->npix[i];
     mt->job_from = 0;
     mt->njob = all;
+}
+
+/* Runs fn(arg, i) for every i below n, on every thread (the caller's too), and returns once all
+   are done. The items must not depend on each other; with one thread, in order here. Only between
+   flushes (the helpers are idle then). */
+static void mt_run(raster *r, void (*fn)(void *, int), void *arg, int n)
+{
+    raster_mt *mt = mt_get(r);
+    if (!mt || n < 2) {
+        for (int i = 0; i < n; i++) fn(arg, i);
+        return;
+    }
+    rw_mutex_lock(&mt->m);
+    mt->task = fn;
+    mt->task_arg = arg;
+    mt->task_n = n;
+    mt->task_next = 0;
+    mt->left = mt->n - 1;
+    mt->gen++;
+    rw_cond_broadcast(&mt->go);
+    rw_mutex_unlock(&mt->m);
+    for (;;) {
+        int i;
+        rw_mutex_lock(&mt->m);
+        i = mt->task_next++;
+        rw_mutex_unlock(&mt->m);
+        if (i >= n) break;
+        fn(arg, i);
+    }
+    rw_mutex_lock(&mt->m);
+    while (mt->left > 0) rw_cond_wait(&mt->done, &mt->m);
+    mt->task = NULL;
+    rw_mutex_unlock(&mt->m);
 }
 
 static void queue_clear(raster_mt *mt)
@@ -2361,6 +2484,8 @@ static void mt_free(raster *r)
     free(mt->ctxs);
     free(mt->jobs);
     free(mt->snaps);
+    free(mt->band_at);
+    free(mt->band_jobs);
     free(mt);
     r->mt = NULL;
 }
@@ -2554,17 +2679,20 @@ static void emit_one(emitter *e, int kind, ctx *x, int ci, const vtx *a, const v
         j->v[0] = *a;
         if (b) j->v[1] = *b;
         if (c) j->v[2] = *c;
+        /* (comparisons, not fminf / fmaxf: MSVC calls those, and this runs for every primitive; a NaN
+           widens the range to every row either way) */
         if (e->self && x == e->x) {
-            e->vmin = fminf(e->vmin, a->v);
-            e->vmax = fmaxf(e->vmax, a->v);
-            if (b) { e->vmin = fminf(e->vmin, b->v); e->vmax = fmaxf(e->vmax, b->v); }
-            if (c) { e->vmin = fminf(e->vmin, c->v); e->vmax = fmaxf(e->vmax, c->v); }
+            float v0 = a->v;
+            if (v0 < e->vmin) e->vmin = v0;
+            if (v0 > e->vmax) e->vmax = v0;
+            if (b) { if (b->v < e->vmin) e->vmin = b->v; if (b->v > e->vmax) e->vmax = b->v; }
+            if (c) { if (c->v < e->vmin) e->vmin = c->v; if (c->v > e->vmax) e->vmax = c->v; }
             if (a->v != a->v || (b && b->v != b->v) || (c && c->v != c->v)) e->vmin = -1e30f;   /* NaN: every row */
         }
         {
             float lo = a->y, hi = a->y;
-            if (b) { lo = fminf(lo, b->y); hi = fmaxf(hi, b->y); }
-            if (c) { lo = fminf(lo, c->y); hi = fmaxf(hi, c->y); }
+            if (b) { if (b->y < lo || b->y != b->y) lo = b->y; if (b->y > hi || b->y != b->y) hi = b->y; }
+            if (c) { if (c->y < lo || c->y != c->y) lo = c->y; if (c->y > hi || c->y != c->y) hi = c->y; }
             j->y0 = x->sy0;
             j->y1 = x->sy1;
             if (lo >= -65536.0f && hi <= 65536.0f) {   /* (not NaN) */
@@ -2859,6 +2987,52 @@ static patch_sample *patch_axis(int n, int div, bool spline, int type, int *coun
     return s;
 }
 
+/* One row of a patch's samples, transformed and lit (mt_run: rows on every thread). */
+typedef struct {
+    raster *r;
+    const vfmt *f;
+    const raw_vtx *cp;
+    const patch_sample *au, *av;
+    int nu, su, tw, th;
+    vtx *grid;
+} patch_rows;
+
+static void patch_row(void *arg, int j)
+{
+    const patch_rows *pr = arg;
+    const patch_sample *au = pr->au, *av = pr->av;
+    vtx *cur = pr->grid + (size_t)j * (size_t)pr->su;
+    for (int i = 0; i < pr->su; i++) {
+        raw_vtx e;
+        memset(&e, 0, sizeof e);
+        for (int b = 0; b < 4; b++) {
+            for (int a = 0; a < 4; a++) {
+                const raw_vtx *c = &pr->cp[(av[j].base + b) * pr->nu + au[i].base + a];
+                float w = au[i].w[a] * av[j].w[b];
+                for (int k = 0; k < 3; k++) e.pos[k] += w * c->pos[k];
+                for (int k = 0; k < 3; k++) e.n[k] += w * c->n[k];
+                for (int k = 0; k < 4; k++) e.c[k] += w * c->c[k];
+                e.u += w * c->u;
+                e.v += w * c->v;
+            }
+        }
+        if (!pr->f->tc) {
+            e.u = au[i].t;
+            e.v = av[j].t;
+        }
+        project(pr->r, pr->f, &e, pr->tw, pr->th, &cur[i]);
+    }
+}
+
+/* Whether project() may run on several threads at once: spot lights warn (raster_warn writes). */
+static bool project_shared(const raster *r)
+{
+    if (!(r->reg[0x17] & 1)) return true;
+    for (int l = 0; l < 4; l++)
+        if ((r->reg[0x18 + l] & 1) && (r->reg[0x5F + l] >> 8 & 3) == 2) return false;
+    return true;
+}
+
 static void patch(raster *r, uint32_t arg, bool spline)
 {
     psp *p = r->p;
@@ -2921,30 +3095,15 @@ static void patch(raster *r, uint32_t arg, bool spline)
         int pp = (int)(r->reg[0x37] & 3);   /* PATCH_PRIMITIVE (sceGuPatchPrim): 0 triangles, 1 line strips, 2 points */
         patch_sample *au = patch_axis(nu, ds, spline, (int)(arg >> 16 & 3), &su);
         patch_sample *av = patch_axis(nv, dt, spline, (int)(arg >> 18 & 3), &sv);
-        vtx *row[2] = {malloc((size_t)su * sizeof(vtx)), malloc((size_t)su * sizeof(vtx))};
-        if (au && av && row[0] && row[1]) {
+        /* every sample first (on every thread: each depends only on the control points), then the
+           primitives in order, as before */
+        vtx *grid = au && av ? malloc((size_t)su * (size_t)sv * sizeof(vtx)) : NULL;
+        if (grid) {
+            patch_rows pr = {r, &f, cp, au, av, nu, su, tw, th, grid};
+            if (project_shared(r)) mt_run(r, patch_row, &pr, sv);
+            else for (int j = 0; j < sv; j++) patch_row(&pr, j);
             for (int j = 0; j < sv; j++) {
-                vtx *cur = row[j & 1], *prev = row[(j & 1) ^ 1];
-                for (int i = 0; i < su; i++) {
-                    raw_vtx e;
-                    memset(&e, 0, sizeof e);
-                    for (int b = 0; b < 4; b++) {
-                        for (int a = 0; a < 4; a++) {
-                            const raw_vtx *c = &cp[(av[j].base + b) * nu + au[i].base + a];
-                            float w = au[i].w[a] * av[j].w[b];
-                            for (int k = 0; k < 3; k++) e.pos[k] += w * c->pos[k];
-                            for (int k = 0; k < 3; k++) e.n[k] += w * c->n[k];
-                            for (int k = 0; k < 4; k++) e.c[k] += w * c->c[k];
-                            e.u += w * c->u;
-                            e.v += w * c->v;
-                        }
-                    }
-                    if (!f.tc) {
-                        e.u = au[i].t;
-                        e.v = av[j].t;
-                    }
-                    project(r, &f, &e, tw, th, &cur[i]);
-                }
+                vtx *cur = grid + (size_t)j * (size_t)su, *prev = j ? cur - su : cur;
                 if (pp != 0) {
                     /* points: every sample; lines: the grid, along u in each row and along v
                        between rows, with the same joins as the triangles */
@@ -2974,8 +3133,7 @@ static void patch(raster *r, uint32_t arg, bool spline)
         emit_end(&em, self);
         free(au);
         free(av);
-        free(row[0]);
-        free(row[1]);
+        free(grid);
     }
     free(cp);
     if (isz) r->iaddr += (uint32_t)(count * isz);

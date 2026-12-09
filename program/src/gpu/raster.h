@@ -39,6 +39,7 @@ typedef struct {
     uint32_t pal[256];               /* the palette as 8-bit indices see it, decoded (pal_key: its CLUT_FORMAT) */
     uint32_t pal_key;
     bool pal_ok;
+    int pal_n;                       /* entries of pal decoded: 16 (for 4-bit indices) or 256 */
     uint32_t clut_ver;               /* bumped when the CLUT or the decoded palette changes */
     uint64_t prims, transfers, pixels;
     uint32_t prim_kinds;             /* bit per primitive type seen */

@@ -149,7 +149,7 @@ bool recomp_built(const char *dir, const char *build_id)
 bool recomp_build(const psp *p, const char *dir, cg_stats *st, char *msg, size_t cap)
 {
     char dir2[RW_PATH_MAX], build_id[64], src[RW_PATH_MAX], lib[RW_PATH_MAX], log[RW_PATH_MAX], stamp[RW_PATH_MAX];
-    u32_list ents = {0};
+    u32_list ents = {0}, hints = {0};
     cg_module cm;
     char **files = NULL;
     int nfiles = 0;
@@ -168,7 +168,7 @@ bool recomp_build(const psp *p, const char *dir, cg_stats *st, char *msg, size_t
     fs_remove(stamp);
     add(&ents, p->mod.module_start);
     for (int k = 0; k < p->mod.nimports; k++) add(&ents, p->mod.imports[k].stub);
-    read_hints(dir, &ents);   /* what earlier sessions ran on the interpreter */
+    read_hints(dir, &hints);   /* what earlier sessions ran on the interpreter */
     memset(&cm, 0, sizeof cm);
     cm.build_id = build_id;
     cm.text = p->mod.seg_addr[0];
@@ -181,8 +181,11 @@ bool recomp_build(const psp *p, const char *dir, cg_stats *st, char *msg, size_t
     cm.data_size = p->mod.end - p->mod.seg_addr[0];
     cm.entries = ents.v;
     cm.nentries = ents.n;
+    cm.hints = hints.v;
+    cm.nhints = hints.n;
     ok = cg_generate(p->cpu, &cm, src, &files, &nfiles, st, msg, cap);
     free(ents.v);
+    free(hints.v);
     if (!ok) return false;
     LOGI(SUB_CPU, "recompiler: %d functions (%llu through pointers), %llu instructions (%.1f%% as C), %llu entry points, %d files",
          st->functions, (unsigned long long)st->pointer_entries, (unsigned long long)st->instructions,

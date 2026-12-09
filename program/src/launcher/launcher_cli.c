@@ -840,6 +840,10 @@ static int cmd_boot(int argc, char **argv)
     if (!p) { free(elf); fprintf(stderr, "out of memory\n"); return 1; }
     p->trace_hle = trace;
     p->draw_from = draw_from;
+    {
+        const char *slow = getenv("RW_SLOW_MS");   /* log vblanks that took the host longer (psp.c, slow_vblank) */
+        if (slow) p->slow_ns = strtoull(slow, NULL, 0) * 1000000u;
+    }
     if (ver) psp_set_region(p, ver->id);
     if (trace) log_set_level(LOG_DEBUG);   /* the system calls and what they did (file names...) */
     if (!psp_load(p, elf, n, dump, ms, err, sizeof err)) {

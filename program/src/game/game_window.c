@@ -282,6 +282,7 @@ int game_window_run(const game_args *a)
     configure_input();
     psp_set_render_scale(G.p, G.scale);
     G.p->msg_window = true;   /* the PSP's messages wait for the player (message_page) */
+    G.p->slow_ns = env_u64("RW_SLOW_MS", 25) * 1000000u;   /* the log names each vblank that took longer, and why */
     LOGI(SUB_LAUNCHER, "playing %s at %dx", a->title_id, G.scale);
 
     next = SDL_GetTicksNS();

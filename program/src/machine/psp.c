@@ -5,6 +5,7 @@
 #include "machine/psp.h"
 
 #include "core/log.h"
+#include "core/thread.h"
 #include "cpu/allegrex_ops.h"
 #include "games/fixes.h"
 #include "machine/hle.h"
@@ -208,8 +209,28 @@ static void run_waiting_callbacks(psp *p)
     }
 }
 
+/* A vblank that took the host longer than slow_ns: where the time went (the rest is the game's code). */
+static void slow_vblank(psp *p)
+{
+    uint64_t now = rw_now_ns(), dt = now - p->prof_t0;
+    if (p->prof_t0 && dt > p->slow_ns) {
+        uint64_t known = p->prof_ge_ns + p->prof_io_ns + p->prof_sd_ns + p->prof_at3_ns + p->prof_mix_ns;
+        uint64_t n = p->cpu->steps - p->prof_steps, nat = p->cpu->native_steps - p->prof_native;
+        LOGI(SUB_MACHINE, "slow vblank %llu: %.1f ms (GE %.1f, disc %.1f for %llu KiB, save data %.1f, ATRAC %.1f, mixing %.1f, "
+             "the rest %.1f; %.2fM instructions, %.0f%% recompiled)", (unsigned long long)p->vblanks, (double)dt / 1e6, (double)p->prof_ge_ns / 1e6,
+             (double)p->prof_io_ns / 1e6, (unsigned long long)(p->prof_io_bytes >> 10), (double)p->prof_sd_ns / 1e6,
+             (double)p->prof_at3_ns / 1e6, (double)p->prof_mix_ns / 1e6, (double)(dt > known ? dt - known : 0) / 1e6,
+             (double)n / 1e6, n ? 100.0 * (double)nat / (double)n : 100.0);
+    }
+    p->prof_t0 = now;
+    p->prof_steps = p->cpu->steps;
+    p->prof_native = p->cpu->native_steps;
+    p->prof_ge_ns = p->prof_io_ns = p->prof_io_bytes = p->prof_sd_ns = p->prof_at3_ns = p->prof_mix_ns = 0;
+}
+
 static void vblank(psp *p)
 {
+    if (p->slow_ns) slow_vblank(p);
     p->vblanks++;
     for (int t = 0; t < K_MAX_THREADS; t++) {
         k_thread *th = &p->th[t];
@@ -219,7 +240,11 @@ static void vblank(psp *p)
         if (p->vblank_intr[i].handler && p->vblank_intr[i].enabled)
             k_call_guest(p, p->vblank_intr[i].handler, (uint32_t)i, p->vblank_intr[i].arg, 0, PSP_INTR_STACK_TOP);
     }
-    audio_flush(p);
+    {
+        uint64_t t0 = p->slow_ns ? rw_now_ns() : 0;
+        audio_flush(p);
+        if (t0) p->prof_mix_ns += rw_now_ns() - t0;
+    }
     if (p->on_vblank) p->on_vblank(p, p->on_vblank_user);
 }
 

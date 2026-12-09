@@ -5,6 +5,7 @@
 #include "machine/hle.h"
 
 #include "gpu/raster.h"
+#include "core/thread.h"
 
 #include <stdlib.h>
 
@@ -77,8 +78,10 @@ static void ge_run_list(psp *p, int id);
 /* Runs a list until it ends or reaches its stall address. */
 static void ge_run(psp *p, int id)
 {
+    uint64_t t0 = p->slow_ns ? rw_now_ns() : 0;
     ge_run_list(p, id);
     raster_lists_done(&p->ge->r);
+    if (t0) p->prof_ge_ns += rw_now_ns() - t0;
 }
 
 static void ge_run_list(psp *p, int id)

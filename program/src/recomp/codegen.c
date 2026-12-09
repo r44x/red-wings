@@ -168,6 +168,8 @@ typedef struct {
     uint32_t words;
     uint8_t *entry;             /* per word: a function starts here */
     uint8_t *cand;              /* per word: already a pointer candidate */
+    uint8_t *extra;             /* per word: a hint inside a function's code, one of its block starts */
+    u32s *visit;                /* when set, explore lists every word it reaches */
     uint32_t *blk, *seen;       /* per word: the stamp of the exploration that made it a block start / reached it */
     uint32_t stamp;
     bool final;                 /* the current exploration stops at other functions' entries */
@@ -221,6 +223,7 @@ static explored explore(cg *g, uint32_t entry, bool final, u32s *calls, u32s *pt
             if (final && a != entry && g->entry[widx(g, a)]) break;
             if (!fetch(g->c, a, &w)) { r.unknown = true; break; }
             g->seen[widx(g, a)] = g->stamp;
+            if (g->visit) push(g->visit, a);
             if (++r.count >= limit) break;
             d = decode(w, a);
             if (ptrs) {   /* addresses built in two halves */
@@ -237,7 +240,10 @@ static explored explore(cg *g, uint32_t entry, bool final, u32s *calls, u32s *pt
             if (d.kind == K_BREAK) break;
             /* a branch or jump: its delay slot, then where it goes */
             r.returns = true;
-            if (in_text(g, a + 4)) g->seen[widx(g, a + 4)] = g->stamp;
+            if (in_text(g, a + 4)) {
+                g->seen[widx(g, a + 4)] = g->stamp;
+                if (g->visit) push(g->visit, a + 4);
+            }
             {
                 uint32_t dw;
                 if (!fetch(g->c, a + 4, &dw) || is_control(decode(dw, a + 4).kind)) break;   /* handed to the interpreter */
@@ -717,7 +723,19 @@ static void emit_function(em *e, uint32_t entry, u32s *table_pc, u32s *table_fn,
 {
     cg *g = e->g;
     FILE *f = e->f;
+    u32s seen = {0};
+    g->visit = &seen;
     explore(g, entry, true, NULL, NULL, MAX_FN_INSNS);
+    g->visit = NULL;
+    /* hints in this function's code: entered there too (one block ends where the next starts) */
+    for (size_t k = 0; k < seen.n; k++) {
+        uint32_t a = seen.v[k];
+        if (g->extra[widx(g, a)] && g->blk[widx(g, a)] != g->stamp) {
+            g->blk[widx(g, a)] = g->stamp;
+            push(&g->blocks, a);
+        }
+    }
+    free(seen.v);
     qsort(g->blocks.v, g->blocks.n, sizeof *g->blocks.v, cmp_u32);
     e->entry = entry;
     /* entered at any block: the entry itself first (calls), then a switch (TinyCC: a binary search) */
@@ -778,9 +796,10 @@ bool cg_generate(const alg_cpu *c, const cg_module *m, const char *out_dir, char
     g.words = m->text_size / 4;
     g.entry = calloc(g.words + 1, 1);
     g.cand = calloc(g.words + 1, 1);
+    g.extra = calloc(g.words + 1, 1);
     g.blk = calloc(g.words + 1, sizeof *g.blk);
     g.seen = calloc(g.words + 1, sizeof *g.seen);
-    if (!g.entry || !g.cand || !g.blk || !g.seen) { snprintf(msg, cap, "out of memory"); goto done; }
+    if (!g.entry || !g.cand || !g.extra || !g.blk || !g.seen) { snprintf(msg, cap, "out of memory"); goto done; }
     if (!fs_mkdirs(out_dir)) { snprintf(msg, cap, "can't create %.400s", out_dir); goto done; }
 
     /* the entries: given, then every call target, then plausible pointers, until nothing new */
@@ -793,6 +812,7 @@ bool cg_generate(const alg_cpu *c, const cg_module *m, const char *out_dir, char
         uint32_t w;
         if (fetch(c, a, &w) && in_text(&g, w) && !g.cand[widx(&g, w)]) { g.cand[widx(&g, w)] = 1; push(&ptrs, w); }
     }
+    for (size_t pass = 0;; pass++) {
     for (;;) {
         while (queue.n) {
             uint32_t a = queue.v[--queue.n];
@@ -815,8 +835,43 @@ bool cg_generate(const alg_cpu *c, const cg_module *m, const char *out_dir, char
         }
         if (!queue.n) break;
     }
+    /* the hints (codegen 7): one inside the code some function reaches is a block start of that
+       function; only one no function reaches becomes a function, and what it calls is found as above.
+       Made functions, each hint split the code it fell in, so a loop the interpreter had once entered
+       in the middle ran one instruction per function, back through alg_run each time, and each such
+       exit left the next instruction to the interpreter, the next run's hint (2026-12-09: the game's
+       byte copy at EU 0x089FFA3C, a function per instruction after a few runs). */
+    {
+        u32s seen = {0};
+        size_t added = 0;
+        uint8_t *covered = m->nhints ? calloc(g.words + 1, 1) : NULL;
+        if (covered) {
+            g.visit = &seen;
+            for (uint32_t k = 0; k < g.words; k++) {
+                if (!g.entry[k]) continue;
+                seen.n = 0;
+                explore(&g, m->text + 4 * k, true, NULL, NULL, MAX_FN_INSNS);
+                for (size_t i = 0; i < seen.n; i++) covered[widx(&g, seen.v[i])] = 1;
+            }
+            g.visit = NULL;
+            for (size_t k = 0; k < m->nhints; k++) {
+                uint32_t h = m->hints[k];
+                if (!in_text(&g, h) || g.entry[widx(&g, h)]) continue;
+                if (covered[widx(&g, h)]) { g.extra[widx(&g, h)] = 1; continue; }
+                if (g.extra[widx(&g, h)]) continue;
+                g.entry[widx(&g, h)] = 1;
+                push(&queue, h);
+                added++;
+            }
+        }
+        free(covered);
+        free(seen.v);
+        if (!added || pass > 8) break;
+        /* new functions may make earlier hints covered: those were marked extra, which stays right */
+    }
+    }
     for (uint32_t k = 0; k < g.words; k++)
-        if (g.entry[k]) push(&funcs, m->text + 4 * k);
+        if (g.entry[k]) { push(&funcs, m->text + 4 * k); g.extra[k] = 0; }
 
     /* the C: functions in files of per, then the main file with the table and the export */
     memset(&e, 0, sizeof e);
@@ -895,6 +950,6 @@ done:
         free(files);
     }
     free(queue.v); free(calls.v); free(ptrs.v); free(funcs.v); free(tpc.v); free(tfn.v);
-    free(g.entry); free(g.cand); free(g.blk); free(g.seen); free(g.blocks.v); free(g.stack.v);
+    free(g.entry); free(g.cand); free(g.extra); free(g.blk); free(g.seen); free(g.blocks.v); free(g.stack.v);
     return ok;
 }

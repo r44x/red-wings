@@ -145,6 +145,8 @@ struct psp {
     /* time */
     uint64_t now_ns;
     uint64_t ctrl_next;                /* the first vblank whose pad sample sceCtrlReadBufferPositive hasn't read */
+    /* host time spent since the last vblank, for the slow-vblank log (slow_ns: 0 off; psp.c, vblank) */
+    uint64_t slow_ns, prof_t0, prof_ge_ns, prof_io_ns, prof_io_bytes, prof_sd_ns, prof_at3_ns, prof_mix_ns, prof_steps, prof_native;
     uint64_t savedata_until;           /* the save-data utility was used lately: the vblank to which the window may
                                           run the game faster (game/game_window.c) */
     uint32_t cpu_mhz;                  /* the CPU clock the game set (scePower_469989AD): instructions per microsecond */

@@ -12,6 +12,7 @@
    straight through, checked on the game's tracks). The game only uses whole files in memory (it
    imports no streaming calls). */
 #include "machine/hle.h"
+#include "core/thread.h"
 
 #include <stdlib.h>
 
@@ -285,12 +286,19 @@ static void atrac_is_second_buffer_needed(psp *p)
     hle_ret(p, a->set ? 0 : AT_UNSET_DATA);
 }
 
+static void atrac_decode_timed(psp *p)
+{
+    uint64_t t0 = p->slow_ns ? rw_now_ns() : 0;
+    atrac_decode(p);
+    if (t0) p->prof_at3_ns += rw_now_ns() - t0;
+}
+
 const hle_entry hle_atrac_table[] = {
     {"sceAtracGetAtracID", atrac_get_id},
     {"sceAtracReleaseAtracID", atrac_release},
     {"sceAtracSetData", atrac_set_data},
     {"sceAtracSetLoopNum", atrac_set_loop_num},
-    {"sceAtracDecodeData", atrac_decode},
+    {"sceAtracDecodeData", atrac_decode_timed},
     {"sceAtracGetRemainFrame", atrac_get_remain_frame},
     {"sceAtracGetNextSample", atrac_get_next_sample},
     {"sceAtracGetSoundSample", atrac_get_sound_sample},

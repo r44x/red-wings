@@ -5,6 +5,7 @@
 #include "machine/hle.h"
 
 #include "core/fs.h"
+#include "core/thread.h"
 #include "formats/iso9660.h"
 
 #include <stdio.h>
@@ -167,9 +168,13 @@ static int64_t do_read(psp *p, k_file *f, uint32_t buf, uint32_t size)
     if (size > f->size - f->pos) size = (uint32_t)(f->size - f->pos);
     dst = psp_ptr(p, buf, size);
     if (!dst) { psp_stop(p, "sceIoRead of %s into 0x%08X+0x%X: outside memory", f->path, buf, size); return -1; }
-    if (!storage_read(p->disc.image, (uint64_t)f->lba * ISO_BLOCK + f->pos, dst, size)) {
-        psp_stop(p, "can't read %s at 0x%llX from the disc image", f->path, (unsigned long long)f->pos);
-        return -1;
+    {
+        uint64_t t0 = p->slow_ns ? rw_now_ns() : 0;
+        if (!storage_read(p->disc.image, (uint64_t)f->lba * ISO_BLOCK + f->pos, dst, size)) {
+            psp_stop(p, "can't read %s at 0x%llX from the disc image", f->path, (unsigned long long)f->pos);
+            return -1;
+        }
+        if (t0) { p->prof_io_ns += rw_now_ns() - t0; p->prof_io_bytes += size; }
     }
     f->pos += size;
     return size;

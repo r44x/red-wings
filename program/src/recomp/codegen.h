@@ -12,14 +12,17 @@
 
 /* Bump whenever the analysis or the generated C changes: libraries carry it in their build id
    and are rebuilt. */
-#define RW_CODEGEN_VERSION 6
+#define RW_CODEGEN_VERSION 7
 
 typedef struct {
     const char *build_id;       /* recorded in the module, checked when it's loaded */
     uint32_t text, text_size;    /* where code may be, in guest memory (read through the CPU's pages) */
     uint32_t data, data_size;    /* scanned for pointers into the code (function tables, callbacks) */
-    const uint32_t *entries;     /* known function entries (module_start, import stubs, hints) */
+    const uint32_t *entries;     /* known function entries (module_start, import stubs) */
     size_t nentries;
+    const uint32_t *hints;       /* where earlier runs entered the interpreter: inside a function's code a
+                                    block start of it, else a function of its own */
+    size_t nhints;
     int funcs_per_file;          /* 0: a default */
 } cg_module;
 

@@ -2,6 +2,7 @@
    Parameters from the public SDK documentation (pspdisplay.h, pspctrl.h, pspaudio.h,
    psputility*.h, psprtc.h, pspimpose.h). */
 #include "machine/hle.h"
+#include "core/thread.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -333,7 +334,11 @@ static void savedata_init_start(psp *p)
     uint32_t r;
     if (p->dlg_status[DLG_SAVEDATA] != 0) { hle_ret(p, 0x80110004u); return; }   /* one at a time */
     p->savedata_until = p->vblanks + SAVEDATA_BUSY_VBLANKS;
-    r = savedata_run(p, ARG(0));
+    {
+        uint64_t t0 = p->slow_ns ? rw_now_ns() : 0;
+        r = savedata_run(p, ARG(0));
+        if (t0) p->prof_sd_ns += rw_now_ns() - t0;
+    }
     if (p->stop_msg[0]) return;
     dlg_start(p, DLG_SAVEDATA);
     p->dlg_result[DLG_SAVEDATA] = r;
