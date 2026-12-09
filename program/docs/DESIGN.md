@@ -47,12 +47,12 @@ The current phase and each phase's exit criteria (from `PCUP/CLAUDE.md`, "Phases
   - [x] random interpreter-vs-native test (`test_recomp`): 600 random programs, about 0.4 million instructions per seed in random time slices, 0 differences on 8 seeds; a deliberate bug in an ALU operation or in the step accounting is caught at once
   - [x] hints: entry points that ran on the interpreter go to `hints.txt` and become functions at the next recompile (the title went from 99.94% to 99.98%)
   - [x] Code column measured by the deep test (every scenario identical to the interpreter's baseline)
-- [ ] 5 Hardware / OS model: the game plays (current)
+- [x] 5 Hardware / OS model: the game plays (done 2026-12-09: the user played it and found the sound and the movies good)
   - [x] all three games of the collection start (2026-12-07): Final Fantasy IV to Kaipo, Interlude to Cecil's room in Baron and The After Years to the Red Wings' deck, on all three versions, with nothing unknown or approximate on the way (deep-test scenarios `interlude` and `afteryears`)
-- [ ] 6 Video, sound, input
-- [ ] 7 Launcher and overlay: the template's launcher and overlay, the provider and the game window (2026-12-06); `recomplauncher.json` (2026-12-06, "RecompLauncher" below: setup step, `--cli prepare --setup`, `--play` without an ID playing the version set up, settings from `overlay.json`, saves, folders, exit codes); the PSP's message dialogs as pages in the window (2026-12-07). Not yet tried in RecompLauncher itself, nor the game window with a controller
-- [ ] 8 Full deep-test baseline accepted
-- [ ] 9 Release (gate)
+- [x] 6 Video, sound, input (done 2026-12-09, the user's sign-off)
+- [x] 7 Launcher and overlay (done 2026-12-09, the user's sign-off): the template's launcher and overlay, the provider and the game window (2026-12-06); `recomplauncher.json` (2026-12-06, "RecompLauncher" below: setup step, `--cli prepare --setup`, `--play` without an ID playing the version set up, settings from `overlay.json`, saves, folders, exit codes); the PSP's message dialogs as pages in the window (2026-12-07). Not yet tried in RecompLauncher itself, nor the game window with a controller
+- [x] 8 Full deep-test baseline accepted (signed off by the user 2026-12-09)
+- [x] 9 Release (gate): signed off by the user 2026-12-09; the game runs, and 0.1.0 is published after the user's own tests
 
 ## Supported versions
 
