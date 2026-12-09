@@ -73,6 +73,8 @@ void raster_free(raster *r)
 {
     hd_free(r);
     mt_free(r);
+    free(r->glyphs);
+    r->glyphs = NULL;
 }
 
 void raster_set_scale(raster *r, int scale)
@@ -186,6 +188,7 @@ static uint64_t hd_hash(raster *r, const raster_hd *h)
 void raster_lists_done(raster *r)
 {
     raster_flush(r);
+    r->lists++;
     for (int i = 0; i < RASTER_HD_SURFS; i++) {
         raster_hd *h = &r->hd[i];
         if (!h->px || !h->drawn) continue;
@@ -631,6 +634,7 @@ typedef struct {
     int lopv;
     bool flat;
     int s;                            /* 1 for VRAM, the scale for a shadow */
+    float tuv;                        /* texture coordinates times this in a shadow (2: the smoothed glyphs) */
     const uint32_t *pal;              /* the palette as 4- and 8-bit indices see it */
     const uint8_t *clut;              /* the loaded CLUT (16- and 32-bit indices) */
     int snap;                         /* queued: which palette copy (-1: none) */
@@ -1827,6 +1831,7 @@ static bool setup(raster *r, ctx *x, const vfmt *f)
     memset(x, 0, sizeof *x);
     x->r = r;
     x->s = 1;
+    x->tuv = 1.0f;
     x->pal = r->pal;
     x->clut = r->clut;
     x->snap = -1;
@@ -1928,6 +1933,155 @@ static bool setup(raster *r, ctx *x, const vfmt *f)
     return true;
 }
 
+/* ---- smooth text (the video_smooth_text option) ----
+
+   The game draws all its text from one glyph cache: a 4-bit, 512 x 512 swizzled texture it fills
+   while running with the letters it needs (Latin, kana, kanji and the rest, from PAC1.BIN). Its
+   address is kept at 0x08C4A1E8 in all three versions (0x09EB8F00 there; 2026-12-09, memory dumps
+   of the newgame route at the title menu and on the airship). Its palette is one colour (white)
+   with the alpha as coverage, stored shuffled (index 12 is 0xFE, 3 is 0x30, ...); the vertex colour
+   gives the text its colour. Above 1x the shadow pass reads a smoothed copy at twice the size
+   instead: the coverage interpolated (Catmull-Rom), its contrast raised so edges stay crisp, then
+   back to the palette index with the nearest alpha, so everything after the texture fetch is as
+   before. Same letters, spacing and line breaks; only the edges change. */
+
+#define GLYPH_PTR   0x08C4A1E8u   /* where the game keeps the glyph cache's address */
+#define GLYPH_SIZE  512
+#define GLYPH_BYTES (GLYPH_SIZE * GLYPH_SIZE / 2)
+#define GLYPH_CONTRAST 2.6f       /* by eye on Latin letters and kanji: 1.8 looked smudged to the user, 3.5 stepped (2026-12-09) */
+
+struct raster_glyphs {
+    uint32_t addr;
+    uint32_t pal[16];                         /* the palette the copy was made with */
+    bool valid;
+    uint64_t lists, transfers;                /* checked since the last list or block transfer? */
+    uint8_t src[GLYPH_BYTES];                 /* the cache as last seen (swizzled) */
+    uint8_t cov[GLYPH_SIZE * GLYPH_SIZE];     /* its coverage, 0-255, in rows */
+    uint8_t to_index[256];                    /* coverage -> the index with the nearest alpha */
+    uint8_t out[4 * GLYPH_SIZE * GLYPH_SIZE]; /* the 2x copy: 8-bit indices, 1024 x 1024, in rows */
+};
+
+/* Catmull-Rom weights for the two phases a 2x copy needs: output pixel 2k sits at input k - 0.25
+   (weights for t = 0.75 from k - 2), 2k + 1 at k + 0.25 (t = 0.25 from k - 1). */
+static void glyph_weights(float t, float *w)
+{
+    w[0] = ((-t + 2.0f) * t - 1.0f) * t * 0.5f;
+    w[1] = ((3.0f * t - 5.0f) * t * t + 2.0f) * 0.5f;
+    w[2] = ((-3.0f * t + 4.0f) * t + 1.0f) * t * 0.5f;
+    w[3] = (t - 1.0f) * t * t * 0.5f;
+}
+
+/* Redoes the 2x copy over input texels [x0, x1) x [y0, y1) (already widened by the filter's reach). */
+static void glyphs_redo(raster_glyphs *g, int x0, int y0, int x1, int y1)
+{
+    float w[2][4];
+    glyph_weights(0.75f, w[0]);
+    glyph_weights(0.25f, w[1]);
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > GLYPH_SIZE) x1 = GLYPH_SIZE;
+    if (y1 > GLYPH_SIZE) y1 = GLYPH_SIZE;
+    for (int oy = 2 * y0; oy < 2 * y1; oy++) {
+        const float *wy = w[oy & 1];
+        int by = (oy >> 1) - 2 + (oy & 1);
+        for (int ox = 2 * x0; ox < 2 * x1; ox++) {
+            const float *wx = w[ox & 1];
+            int bx = (ox >> 1) - 2 + (ox & 1);
+            float c = 0.0f;
+            int v;
+            for (int j = 0; j < 4; j++) {
+                int yy = by + j;
+                const uint8_t *row = g->cov + (size_t)(yy < 0 ? 0 : yy >= GLYPH_SIZE ? GLYPH_SIZE - 1 : yy) * GLYPH_SIZE;
+                float a = 0.0f;
+                for (int i = 0; i < 4; i++) {
+                    int xx = bx + i;
+                    a += wx[i] * (float)row[xx < 0 ? 0 : xx >= GLYPH_SIZE ? GLYPH_SIZE - 1 : xx];
+                }
+                c += wy[j] * a;
+            }
+            c = (c - 127.5f) * GLYPH_CONTRAST + 127.5f;
+            v = (int)(c + 0.5f);
+            g->out[(size_t)oy * (2 * GLYPH_SIZE) + (size_t)ox] = g->to_index[v < 0 ? 0 : v > 255 ? 255 : v];
+        }
+    }
+}
+
+/* Brings the 2x copy up to date with the cache and palette; false when it can't stand in. */
+static bool glyphs_refresh(raster *r, const ctx *x, uint32_t addr)
+{
+    raster_glyphs *g = r->glyphs;
+    const uint8_t *src = x->tbase;
+    bool all;
+    if (!g) {
+        g = r->glyphs = calloc(1, sizeof *g);
+        if (!g) return false;
+    }
+    if (g->lists == r->lists + 1 && g->transfers == r->transfers && g->addr == addr &&
+        memcmp(g->pal, x->pal, sizeof g->pal) == 0)
+        return g->valid;   /* checked since the last list or transfer: the cache can't have changed */
+    /* (a stand-in is made only for a palette of one colour: then the index is coverage alone) */
+    for (int i = 1; i < 16; i++)
+        if (((x->pal[i] ^ x->pal[0]) & 0xFFFFFFu) && (x->pal[i] >> 24) && (x->pal[0] >> 24)) {
+            g->valid = false;
+            g->lists = r->lists + 1;
+            g->transfers = r->transfers;
+            memcpy(g->pal, x->pal, sizeof g->pal);
+            return false;
+        }
+    raster_flush(r);   /* (queued primitives may still read the copy as it is) */
+    all = !g->valid || g->addr != addr || memcmp(g->pal, x->pal, sizeof g->pal) != 0;
+    if (all) {
+        for (int c = 0; c < 256; c++) {
+            int best = 0, bd = 1 << 30;
+            for (int i = 0; i < 16; i++) {
+                int d = (int)(x->pal[i] >> 24) - c;
+                if (d < 0) d = -d;
+                if (d < bd) { bd = d; best = i; }
+            }
+            g->to_index[c] = (uint8_t)best;
+        }
+    }
+    /* blocks of 16 bytes x 8 rows (32 x 8 texels), as the cache is swizzled */
+    for (int blk = 0; blk < GLYPH_BYTES / 128; blk++) {
+        const uint8_t *b = src + (size_t)blk * 128;
+        int bx = (blk % (GLYPH_SIZE / 32)) * 32, by = (blk / (GLYPH_SIZE / 32)) * 8;
+        if (!all && memcmp(b, g->src + (size_t)blk * 128, 128) == 0) continue;
+        memcpy(g->src + (size_t)blk * 128, b, 128);
+        for (int y = 0; y < 8; y++)
+            for (int i = 0; i < 16; i++) {
+                uint8_t v = b[y * 16 + i];
+                g->cov[(size_t)(by + y) * GLYPH_SIZE + (size_t)(bx + 2 * i)] = (uint8_t)(x->pal[v & 15] >> 24);
+                g->cov[(size_t)(by + y) * GLYPH_SIZE + (size_t)(bx + 2 * i + 1)] = (uint8_t)(x->pal[v >> 4] >> 24);
+            }
+        if (!all) glyphs_redo(g, bx - 2, by - 2, bx + 34, by + 10);
+    }
+    if (all) glyphs_redo(g, 0, 0, GLYPH_SIZE, GLYPH_SIZE);
+    memcpy(g->pal, x->pal, sizeof g->pal);
+    g->addr = addr;
+    g->valid = true;
+    g->lists = r->lists + 1;
+    g->transfers = r->transfers;
+    return true;
+}
+
+/* The 2x pass of a primitive textured with the glyph cache reads the smoothed copy instead. */
+static void glyphs_use(raster *r, const ctx *x, ctx *h)
+{
+    const uint8_t *pp;
+    uint32_t addr = (r->reg[0xA0] & 0xFFFFF0u) | (r->reg[0xA8] & 0x0F0000u) << 8;
+    if (x->tfmt != 4 || x->tw != GLYPH_SIZE || x->th != GLYPH_SIZE || x->tbw != GLYPH_SIZE || !x->tswz) return;
+    pp = psp_ptr(r->p, GLYPH_PTR, 4);
+    if (!pp || rd_u32(pp) != addr || !psp_ptr(r->p, addr, GLYPH_BYTES)) return;
+    if (!glyphs_refresh(r, x, addr)) return;
+    h->tbase = r->glyphs->out;
+    h->tfmt = 5;
+    h->tbpp = 8;
+    h->tw = h->th = h->tbw = 2 * GLYPH_SIZE;
+    h->tstride = 2 * GLYPH_SIZE;
+    h->tswz = 0;
+    h->tuv = 2.0f;
+}
+
 /* The context drawing the same primitive into the shadows (h), from the 1x one; false at 1x. */
 static bool setup_hd(raster *r, const ctx *x, ctx *h)
 {
@@ -1955,6 +2109,7 @@ static bool setup_hd(raster *r, const ctx *x, ctx *h)
     h->ztest = x->ztest && h->zb;
     h->sx0 = x->sx0 * s; h->sy0 = x->sy0 * s;
     h->sx1 = x->sx1 * s + s - 1; h->sy1 = x->sy1 * s + s - 1;
+    if (r->smooth_text && s == 2 && x->tex) glyphs_use(r, x, h);
     return true;
 }
 
@@ -1963,6 +2118,10 @@ static void up(const ctx *h, const vtx *a, vtx *o)
     *o = *a;
     o->x *= (float)h->s;
     o->y *= (float)h->s;
+    if (h->tuv != 1.0f) {
+        o->u *= h->tuv;
+        o->v *= h->tuv;
+    }
 }
 
 /* ---- drawing on several threads ----
