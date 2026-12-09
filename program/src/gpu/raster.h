@@ -10,7 +10,6 @@
 
 typedef struct psp psp;
 typedef struct raster_mt raster_mt;
-typedef struct raster_glyphs raster_glyphs;
 
 /* Most threads that draw a display list's primitives (see raster_flush). */
 #define RASTER_THREADS 16
@@ -50,9 +49,6 @@ typedef struct {
     raster_hd hd[RASTER_HD_SURFS];
     uint64_t hd_tick;
     raster_mt *mt;                   /* queued primitives and the threads drawing them */
-    bool smooth_text;                /* above 1x: the game's glyph cache drawn from a smoothed copy (raster_glyphs) */
-    raster_glyphs *glyphs;
-    uint64_t lists;                  /* display lists done (raster_lists_done) */
     int threads;                     /* drawing threads: 0 picks (RW_RASTER_THREADS or the CPUs); set before drawing */
 } raster;
 

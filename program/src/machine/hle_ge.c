@@ -70,7 +70,6 @@ static void ge_callback(psp *p, gpu *g, int cbid, bool finish, uint32_t arg)
 
 void psp_set_render_scale(psp *p, int scale) { if (p->ge) raster_set_scale(&p->ge->r, scale); }
 int psp_render_scale(const psp *p) { return p->ge ? p->ge->r.scale : 1; }
-void psp_set_smooth_text(psp *p, bool on) { if (p->ge) p->ge->r.smooth_text = on; }
 const uint8_t *ge_hd_frame(psp *p, uint32_t addr, int w, int bpp) { return p->ge ? raster_hd_frame(&p->ge->r, addr, w, bpp) : NULL; }
 
 static void ge_run_list(psp *p, int id);

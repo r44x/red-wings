@@ -715,7 +715,7 @@ static int cmd_boot(int argc, char **argv)
     static wav_rec wav;
     const char *wav_path = NULL;
     int scale = 1;
-    bool skip_movies = false, smooth_text = false;
+    bool skip_movies = false;
     static boot_hook hook;
     uint64_t vblanks = 0, draw_from = 0;
     char elf_path[RW_PATH_MAX], dump[RW_PATH_MAX], err[200], note[256], ms[RW_PATH_MAX], shot[RW_PATH_MAX];
@@ -815,7 +815,6 @@ static int cmd_boot(int argc, char **argv)
         else if (strcmp(argv[i], "--wav") == 0 && i + 1 < argc) wav_path = argv[++i];
         else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) scale = atoi(argv[++i]);
         else if (strcmp(argv[i], "--skip-movies") == 0) skip_movies = true;
-        else if (strcmp(argv[i], "--smooth-text") == 0) smooth_text = true;
         else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc) hook.watch = (uint32_t)strtoul(argv[++i], NULL, 16);
         else if (strcmp(argv[i], "--interp") == 0) interp = true;
         else if (strcmp(argv[i], "--recomp-dir") == 0 && i + 1 < argc) recomp_set_base(argv[++i]);
@@ -868,7 +867,6 @@ static int cmd_boot(int argc, char **argv)
     if (scale != 1 && scale != 2) { fprintf(stderr, "--scale: 1 or 2\n"); psp_destroy(p); return 2; }
     psp_set_render_scale(p, scale);
     p->skip_movies = skip_movies;
-    psp_set_smooth_text(p, smooth_text);
     if (wav_path) {
         memset(&wav, 0, sizeof wav);
         wav.rate = PSP_AUDIO_RATE;
@@ -1073,7 +1071,7 @@ static void help(void)
            "                       games/versions_files.inc)\n"
            "  boot <ver|elf> [n] [--vblanks v] [--shots v] [--shot-from v] [--input a-b:MASK,...]\n"
            "       [--trace-hle] [--trace-from v] [--interp] [--draw-from v] [--watch a] [--wav f] [--scale 2]\n"
-           "       [--skip-movies] [--smooth-text]\n"
+           "       [--skip-movies]\n"
            "       [--dump-ram] [--free a[&m][,!b[&m]...]@v[-w]] [--busy-input MASK[+MASK...]/P]\n"
            "       [--idle a[&m][,!b...]] [--hold a[&m][,!b...]:MASK/N[@t]] [--settle n] [--walker tile,step[/MASK]]\n"
            "       [--walk t:U137,R106,W70,...]\n"
@@ -1093,7 +1091,6 @@ static void help(void)
            "                       --wav f: the sound as a WAV file, and how much of it is\n"
            "                       not silent; --scale 2: the GE draws at twice the PSP's\n"
            "                       resolution and the screenshots are 960x544;\n"
-           "                       --smooth-text: with --scale 2, the text from smoothed glyphs;\n"
            "                       --skip-movies: every movie ends as soon as it starts;\n"
            "                       --watch addr: the 16 bytes at addr (hex) printed at each\n"
            "                       screenshot; --dump-ram: the guest RAM saved with each\n"
