@@ -16,6 +16,10 @@
 #include "machine/hle.h"
 
 #include <math.h>
+#if defined(_M_X64) || defined(__SSE2__)
+#include <emmintrin.h>   /* SSE2, in every x86-64 processor */
+#define RW_SSE2 1
+#endif
 #include <stdlib.h>
 #include <string.h>
 
@@ -751,6 +755,25 @@ PIXEL_FN uint32_t sample_k(const ctx *x, float u, float v, unsigned k)
         uint32_t t10 = texel_k(x, wrap(tx + 1, x->tw, x->clamp_u), wrap(ty, x->th, x->clamp_v), k);
         uint32_t t01 = texel_k(x, wrap(tx, x->tw, x->clamp_u), wrap(ty + 1, x->th, x->clamp_v), k);
         uint32_t t11 = texel_k(x, wrap(tx + 1, x->tw, x->clamp_u), wrap(ty + 1, x->th, x->clamp_v), k);
+#if RW_SSE2
+        /* the four channels at once: each lane does the scalar code's operations in its order, so
+           the result is the same to the bit (the sum stays within 0..255.5, so truncating and
+           packing with saturation give what the cast gives) */
+        {
+            const __m128i zero = _mm_setzero_si128();
+            const __m128 vax = _mm_set1_ps(ax), vay = _mm_set1_ps(ay);
+            __m128 a = _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int)t00), zero), zero));
+            __m128 b = _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int)t10), zero), zero));
+            __m128 c = _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int)t01), zero), zero));
+            __m128 d = _mm_cvtepi32_ps(_mm_unpacklo_epi16(_mm_unpacklo_epi8(_mm_cvtsi32_si128((int)t11), zero), zero));
+            __m128 top = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), vax));
+            __m128 bot = _mm_add_ps(c, _mm_mul_ps(_mm_sub_ps(d, c), vax));
+            __m128 r = _mm_add_ps(_mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bot, top), vay)), _mm_set1_ps(0.5f));
+            __m128i i = _mm_cvttps_epi32(r);
+            i = _mm_packs_epi32(i, i);
+            return (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(i, i));
+        }
+#else
         uint32_t out = 0;
         for (int i = 0; i < 4; i++) {
             float a = (float)(t00 >> (8 * i) & 0xFF), b = (float)(t10 >> (8 * i) & 0xFF);
@@ -759,6 +782,7 @@ PIXEL_FN uint32_t sample_k(const ctx *x, float u, float v, unsigned k)
             out |= (uint32_t)(top + (bot - top) * ay + 0.5f) << (8 * i);
         }
         return out;
+#endif
     }
 }
 
@@ -1065,6 +1089,236 @@ static void sprite_copy(ctx *x, const int *col, int ix0, int ix1, int iy0, int i
     }
 }
 
+static bool hot_state(const ctx *x);
+static int hot_index(const ctx *x);
+
+/* A sprite's pixels in one of the fast loops (K_HOT, as for triangles): the same arithmetic as the
+   general loop below, pixel for pixel. Sprites carry the menus, text and many 2D layers all through
+   the game (2026-12-09). */
+PIXEL_FN void sprite_k(ctx *x, const int *col, const int *sp, int ix0, int ix1, int iy0, int iy1, float x0, float y0,
+                       float u0, float v0, float du, float dv, float z, unsigned k)
+{
+    for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
+        float v = v0 + ((float)py + 0.5f - y0) * dv;
+        for (int px = ix0; px <= ix1; px++)
+            fragment_k(x, px, py, col, sp, u0 + ((float)px + 0.5f - x0) * du, v, z, 256, k);
+    }
+}
+
+typedef void (*sprite_fn)(ctx *, const int *, const int *, int, int, int, int, float, float, float, float, float, float, float);
+#define HOT_SPR(n, kk)     static void spr_hot_##n(ctx *x, const int *col, const int *sp, int ix0, int ix1, int iy0, int iy1, float x0, float y0,                             float u0, float v0, float du, float dv, float z)     { sprite_k(x, col, sp, ix0, ix1, iy0, iy1, x0, y0, u0, v0, du, dv, z, kk); }
+HOT_SPR(0, K_HOT)
+HOT_SPR(1, K_HOT | K_PAL8)
+HOT_SPR(2, K_HOT | K_PLAIN)
+HOT_SPR(3, K_HOT | K_PAL8 | K_PLAIN)
+HOT_SPR(4, K_HOT | K_BLEND_ALPHA)
+HOT_SPR(5, K_HOT | K_PAL8 | K_BLEND_ALPHA)
+HOT_SPR(6, K_HOT | K_PLAIN | K_BLEND_ALPHA)
+HOT_SPR(7, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA)
+HOT_SPR(8, K_HOT | K_BLEND_AFIX)
+HOT_SPR(9, K_HOT | K_PAL8 | K_BLEND_AFIX)
+HOT_SPR(10, K_HOT | K_PLAIN | K_BLEND_AFIX)
+HOT_SPR(11, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX)
+HOT_SPR(16, K_HOT | K_LIN)
+HOT_SPR(17, K_HOT | K_PAL8 | K_LIN)
+HOT_SPR(18, K_HOT | K_PLAIN | K_LIN)
+HOT_SPR(19, K_HOT | K_PAL8 | K_PLAIN | K_LIN)
+HOT_SPR(20, K_HOT | K_BLEND_ALPHA | K_LIN)
+HOT_SPR(21, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_LIN)
+HOT_SPR(22, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN)
+HOT_SPR(23, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_LIN)
+HOT_SPR(24, K_HOT | K_BLEND_AFIX | K_LIN)
+HOT_SPR(25, K_HOT | K_PAL8 | K_BLEND_AFIX | K_LIN)
+HOT_SPR(26, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN)
+HOT_SPR(27, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_LIN)
+HOT_SPR(32, K_HOT | K_Z)
+HOT_SPR(33, K_HOT | K_PAL8 | K_Z)
+HOT_SPR(34, K_HOT | K_PLAIN | K_Z)
+HOT_SPR(35, K_HOT | K_PAL8 | K_PLAIN | K_Z)
+HOT_SPR(36, K_HOT | K_BLEND_ALPHA | K_Z)
+HOT_SPR(37, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_Z)
+HOT_SPR(38, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_Z)
+HOT_SPR(39, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_Z)
+HOT_SPR(40, K_HOT | K_BLEND_AFIX | K_Z)
+HOT_SPR(41, K_HOT | K_PAL8 | K_BLEND_AFIX | K_Z)
+HOT_SPR(42, K_HOT | K_PLAIN | K_BLEND_AFIX | K_Z)
+HOT_SPR(43, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_Z)
+HOT_SPR(48, K_HOT | K_LIN | K_Z)
+HOT_SPR(49, K_HOT | K_PAL8 | K_LIN | K_Z)
+HOT_SPR(50, K_HOT | K_PLAIN | K_LIN | K_Z)
+HOT_SPR(51, K_HOT | K_PAL8 | K_PLAIN | K_LIN | K_Z)
+HOT_SPR(52, K_HOT | K_BLEND_ALPHA | K_LIN | K_Z)
+HOT_SPR(53, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_LIN | K_Z)
+HOT_SPR(54, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z)
+HOT_SPR(55, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z)
+HOT_SPR(56, K_HOT | K_BLEND_AFIX | K_LIN | K_Z)
+HOT_SPR(57, K_HOT | K_PAL8 | K_BLEND_AFIX | K_LIN | K_Z)
+HOT_SPR(58, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z)
+HOT_SPR(59, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z)
+HOT_SPR(64, K_HOT | K_NOATEST)
+HOT_SPR(65, K_HOT | K_PAL8 | K_NOATEST)
+HOT_SPR(66, K_HOT | K_PLAIN | K_NOATEST)
+HOT_SPR(67, K_HOT | K_PAL8 | K_PLAIN | K_NOATEST)
+HOT_SPR(68, K_HOT | K_BLEND_ALPHA | K_NOATEST)
+HOT_SPR(69, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_NOATEST)
+HOT_SPR(70, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_NOATEST)
+HOT_SPR(71, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_NOATEST)
+HOT_SPR(72, K_HOT | K_BLEND_AFIX | K_NOATEST)
+HOT_SPR(73, K_HOT | K_PAL8 | K_BLEND_AFIX | K_NOATEST)
+HOT_SPR(74, K_HOT | K_PLAIN | K_BLEND_AFIX | K_NOATEST)
+HOT_SPR(75, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_NOATEST)
+HOT_SPR(80, K_HOT | K_LIN | K_NOATEST)
+HOT_SPR(81, K_HOT | K_PAL8 | K_LIN | K_NOATEST)
+HOT_SPR(82, K_HOT | K_PLAIN | K_LIN | K_NOATEST)
+HOT_SPR(83, K_HOT | K_PAL8 | K_PLAIN | K_LIN | K_NOATEST)
+HOT_SPR(84, K_HOT | K_BLEND_ALPHA | K_LIN | K_NOATEST)
+HOT_SPR(85, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_LIN | K_NOATEST)
+HOT_SPR(86, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_NOATEST)
+HOT_SPR(87, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_NOATEST)
+HOT_SPR(88, K_HOT | K_BLEND_AFIX | K_LIN | K_NOATEST)
+HOT_SPR(89, K_HOT | K_PAL8 | K_BLEND_AFIX | K_LIN | K_NOATEST)
+HOT_SPR(90, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_NOATEST)
+HOT_SPR(91, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_LIN | K_NOATEST)
+HOT_SPR(96, K_HOT | K_Z | K_NOATEST)
+HOT_SPR(97, K_HOT | K_PAL8 | K_Z | K_NOATEST)
+HOT_SPR(98, K_HOT | K_PLAIN | K_Z | K_NOATEST)
+HOT_SPR(99, K_HOT | K_PAL8 | K_PLAIN | K_Z | K_NOATEST)
+HOT_SPR(100, K_HOT | K_BLEND_ALPHA | K_Z | K_NOATEST)
+HOT_SPR(101, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_Z | K_NOATEST)
+HOT_SPR(102, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_Z | K_NOATEST)
+HOT_SPR(103, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_Z | K_NOATEST)
+HOT_SPR(104, K_HOT | K_BLEND_AFIX | K_Z | K_NOATEST)
+HOT_SPR(105, K_HOT | K_PAL8 | K_BLEND_AFIX | K_Z | K_NOATEST)
+HOT_SPR(106, K_HOT | K_PLAIN | K_BLEND_AFIX | K_Z | K_NOATEST)
+HOT_SPR(107, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_Z | K_NOATEST)
+HOT_SPR(112, K_HOT | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(113, K_HOT | K_PAL8 | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(114, K_HOT | K_PLAIN | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(115, K_HOT | K_PAL8 | K_PLAIN | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(116, K_HOT | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(117, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(118, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(119, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(120, K_HOT | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(121, K_HOT | K_PAL8 | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(122, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(123, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
+HOT_SPR(128, K_HOT | K_T565)
+HOT_SPR(130, K_HOT | K_PLAIN | K_T565)
+HOT_SPR(132, K_HOT | K_BLEND_ALPHA | K_T565)
+HOT_SPR(134, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_T565)
+HOT_SPR(136, K_HOT | K_BLEND_AFIX | K_T565)
+HOT_SPR(138, K_HOT | K_PLAIN | K_BLEND_AFIX | K_T565)
+HOT_SPR(144, K_HOT | K_LIN | K_T565)
+HOT_SPR(146, K_HOT | K_PLAIN | K_LIN | K_T565)
+HOT_SPR(148, K_HOT | K_BLEND_ALPHA | K_LIN | K_T565)
+HOT_SPR(150, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_T565)
+HOT_SPR(152, K_HOT | K_BLEND_AFIX | K_LIN | K_T565)
+HOT_SPR(154, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_T565)
+HOT_SPR(160, K_HOT | K_Z | K_T565)
+HOT_SPR(162, K_HOT | K_PLAIN | K_Z | K_T565)
+HOT_SPR(164, K_HOT | K_BLEND_ALPHA | K_Z | K_T565)
+HOT_SPR(166, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_Z | K_T565)
+HOT_SPR(168, K_HOT | K_BLEND_AFIX | K_Z | K_T565)
+HOT_SPR(170, K_HOT | K_PLAIN | K_BLEND_AFIX | K_Z | K_T565)
+HOT_SPR(176, K_HOT | K_LIN | K_Z | K_T565)
+HOT_SPR(178, K_HOT | K_PLAIN | K_LIN | K_Z | K_T565)
+HOT_SPR(180, K_HOT | K_BLEND_ALPHA | K_LIN | K_Z | K_T565)
+HOT_SPR(182, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z | K_T565)
+HOT_SPR(184, K_HOT | K_BLEND_AFIX | K_LIN | K_Z | K_T565)
+HOT_SPR(186, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_T565)
+HOT_SPR(192, K_HOT | K_NOATEST | K_T565)
+HOT_SPR(194, K_HOT | K_PLAIN | K_NOATEST | K_T565)
+HOT_SPR(196, K_HOT | K_BLEND_ALPHA | K_NOATEST | K_T565)
+HOT_SPR(198, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_NOATEST | K_T565)
+HOT_SPR(200, K_HOT | K_BLEND_AFIX | K_NOATEST | K_T565)
+HOT_SPR(202, K_HOT | K_PLAIN | K_BLEND_AFIX | K_NOATEST | K_T565)
+HOT_SPR(208, K_HOT | K_LIN | K_NOATEST | K_T565)
+HOT_SPR(210, K_HOT | K_PLAIN | K_LIN | K_NOATEST | K_T565)
+HOT_SPR(212, K_HOT | K_BLEND_ALPHA | K_LIN | K_NOATEST | K_T565)
+HOT_SPR(214, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_NOATEST | K_T565)
+HOT_SPR(216, K_HOT | K_BLEND_AFIX | K_LIN | K_NOATEST | K_T565)
+HOT_SPR(218, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_NOATEST | K_T565)
+HOT_SPR(224, K_HOT | K_Z | K_NOATEST | K_T565)
+HOT_SPR(226, K_HOT | K_PLAIN | K_Z | K_NOATEST | K_T565)
+HOT_SPR(228, K_HOT | K_BLEND_ALPHA | K_Z | K_NOATEST | K_T565)
+HOT_SPR(230, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_Z | K_NOATEST | K_T565)
+HOT_SPR(232, K_HOT | K_BLEND_AFIX | K_Z | K_NOATEST | K_T565)
+HOT_SPR(234, K_HOT | K_PLAIN | K_BLEND_AFIX | K_Z | K_NOATEST | K_T565)
+HOT_SPR(240, K_HOT | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_SPR(242, K_HOT | K_PLAIN | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_SPR(244, K_HOT | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_SPR(246, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_SPR(248, K_HOT | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_SPR(250, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST | K_T565)
+
+static const sprite_fn spr_hot[256] = {
+        spr_hot_0, spr_hot_1, spr_hot_2, spr_hot_3,
+        spr_hot_4, spr_hot_5, spr_hot_6, spr_hot_7,
+        spr_hot_8, spr_hot_9, spr_hot_10, spr_hot_11,
+        NULL, NULL, NULL, NULL,
+        spr_hot_16, spr_hot_17, spr_hot_18, spr_hot_19,
+        spr_hot_20, spr_hot_21, spr_hot_22, spr_hot_23,
+        spr_hot_24, spr_hot_25, spr_hot_26, spr_hot_27,
+        NULL, NULL, NULL, NULL,
+        spr_hot_32, spr_hot_33, spr_hot_34, spr_hot_35,
+        spr_hot_36, spr_hot_37, spr_hot_38, spr_hot_39,
+        spr_hot_40, spr_hot_41, spr_hot_42, spr_hot_43,
+        NULL, NULL, NULL, NULL,
+        spr_hot_48, spr_hot_49, spr_hot_50, spr_hot_51,
+        spr_hot_52, spr_hot_53, spr_hot_54, spr_hot_55,
+        spr_hot_56, spr_hot_57, spr_hot_58, spr_hot_59,
+        NULL, NULL, NULL, NULL,
+        spr_hot_64, spr_hot_65, spr_hot_66, spr_hot_67,
+        spr_hot_68, spr_hot_69, spr_hot_70, spr_hot_71,
+        spr_hot_72, spr_hot_73, spr_hot_74, spr_hot_75,
+        NULL, NULL, NULL, NULL,
+        spr_hot_80, spr_hot_81, spr_hot_82, spr_hot_83,
+        spr_hot_84, spr_hot_85, spr_hot_86, spr_hot_87,
+        spr_hot_88, spr_hot_89, spr_hot_90, spr_hot_91,
+        NULL, NULL, NULL, NULL,
+        spr_hot_96, spr_hot_97, spr_hot_98, spr_hot_99,
+        spr_hot_100, spr_hot_101, spr_hot_102, spr_hot_103,
+        spr_hot_104, spr_hot_105, spr_hot_106, spr_hot_107,
+        NULL, NULL, NULL, NULL,
+        spr_hot_112, spr_hot_113, spr_hot_114, spr_hot_115,
+        spr_hot_116, spr_hot_117, spr_hot_118, spr_hot_119,
+        spr_hot_120, spr_hot_121, spr_hot_122, spr_hot_123,
+        NULL, NULL, NULL, NULL,
+        spr_hot_128, NULL, spr_hot_130, NULL,
+        spr_hot_132, NULL, spr_hot_134, NULL,
+        spr_hot_136, NULL, spr_hot_138, NULL,
+        NULL, NULL, NULL, NULL,
+        spr_hot_144, NULL, spr_hot_146, NULL,
+        spr_hot_148, NULL, spr_hot_150, NULL,
+        spr_hot_152, NULL, spr_hot_154, NULL,
+        NULL, NULL, NULL, NULL,
+        spr_hot_160, NULL, spr_hot_162, NULL,
+        spr_hot_164, NULL, spr_hot_166, NULL,
+        spr_hot_168, NULL, spr_hot_170, NULL,
+        NULL, NULL, NULL, NULL,
+        spr_hot_176, NULL, spr_hot_178, NULL,
+        spr_hot_180, NULL, spr_hot_182, NULL,
+        spr_hot_184, NULL, spr_hot_186, NULL,
+        NULL, NULL, NULL, NULL,
+        spr_hot_192, NULL, spr_hot_194, NULL,
+        spr_hot_196, NULL, spr_hot_198, NULL,
+        spr_hot_200, NULL, spr_hot_202, NULL,
+        NULL, NULL, NULL, NULL,
+        spr_hot_208, NULL, spr_hot_210, NULL,
+        spr_hot_212, NULL, spr_hot_214, NULL,
+        spr_hot_216, NULL, spr_hot_218, NULL,
+        NULL, NULL, NULL, NULL,
+        spr_hot_224, NULL, spr_hot_226, NULL,
+        spr_hot_228, NULL, spr_hot_230, NULL,
+        spr_hot_232, NULL, spr_hot_234, NULL,
+        NULL, NULL, NULL, NULL,
+        spr_hot_240, NULL, spr_hot_242, NULL,
+        spr_hot_244, NULL, spr_hot_246, NULL,
+        spr_hot_248, NULL, spr_hot_250, NULL,
+        NULL, NULL, NULL, NULL,
+};
+
 static void draw_sprite(ctx *x, const vtx *a, const vtx *b)
 {
     float x0 = a->x, x1 = b->x, y0 = a->y, y1 = b->y, u0 = a->u, u1 = b->u, v0 = a->v, v1 = b->v;
@@ -1111,6 +1365,12 @@ static void draw_sprite(ctx *x, const vtx *a, const vtx *b)
             sprite_copy(x, col, ix0, ix1, iy0, iy1, x0, y0, u0, v0, du, dv);
             return;
         }
+        if (hot_state(x)) {
+            /* the fast loops always add the separate specular: zero here without LIGHT_MODE 1 */
+            static const int none[3] = {0, 0, 0};
+            spr_hot[hot_index(x)](x, col, x->sep ? sp : none, ix0, ix1, iy0, iy1, x0, y0, u0, v0, du, dv, b->z);
+            return;
+        }
         int fg = fog_i(x, b->fog);
         for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
             float v = v0 + ((float)py + 0.5f - y0) * dv;
@@ -1130,6 +1390,27 @@ static bool top_left(const vtx *a, const vtx *b, bool cw)
     float dx = b->x - a->x, dy = b->y - a->y;
     if (!cw) { dx = -dx; dy = -dy; }
     return (dy == 0 && dx > 0) || dy < 0;
+}
+
+/* One pixel of a triangle, inside it, from its weights: its colour (or the triangle's one colour)
+   and specular, then the fragment. */
+PIXEL_FN void tri_pixel(ctx *x, int px, int py, float w0, float w1, float w2, float iq, float u, float vv, float z, int fg,
+                        bool same, const int *flat_i, const int *flat_si, bool sep, float (*cw_)[4],
+                        float (*sw_)[3], unsigned k)
+{
+    float c[4], sc[3];
+    int ci[4], si[3];
+    if (same) {
+        fragment_k(x, px, py, flat_i, sep ? flat_si : NULL, u, vv, z, fg, k);
+        return;
+    }
+    for (int i = 0; i < 4; i++) c[i] = (w0 * cw_[0][i] + w1 * cw_[1][i] + w2 * cw_[2][i]) * iq;
+    for (int i = 0; i < 4; i++) ci[i] = clamp255((int)(c[i] + 0.5f));   /* as fragment() */
+    if (sep) {
+        for (int i = 0; i < 3; i++) sc[i] = (w0 * sw_[0][i] + w1 * sw_[1][i] + w2 * sw_[2][i]) * iq;
+        for (int i = 0; i < 3; i++) si[i] = clamp255((int)(sc[i] + 0.5f));
+    }
+    fragment_k(x, px, py, ci, sep ? si : NULL, u, vv, z, fg, k);
 }
 
 PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, unsigned k)
@@ -1194,13 +1475,50 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
             if (!(xl <= xr + 4.0f)) continue;   /* (NaN too) */
             sx0 = xl - 2.0f > (float)ix0 ? (int)(xl - 2.0f) : ix0;
             sx1 = xr + 2.0f < (float)ix1 ? (int)(xr + 2.0f) + 1 : ix1;
-            for (int px = sx0; px <= sx1; px++) {
+            int px = sx0;
+#if RW_SSE2
+            /* Four pixels at a time: each lane does the scalar loop's operations below in its order
+               (the same to the bit; IEEE products and quotients don't depend on the lane), and the
+               pixels inside then go through tri_pixel one by one, left to right, as before. */
+            if (!fog) {
+                const __m128 vhalf = _mm_set1_ps(0.5f), vone = _mm_set1_ps(1.0f), vinv = _mm_set1_ps(inv_area);
+                /* edge(a, b, cx, cy) = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) */
+                const __m128 e0k = _mm_set1_ps((v2->x - v1->x) * (cy - v1->y)), e0d = _mm_set1_ps(v2->y - v1->y), e0x = _mm_set1_ps(v1->x);
+                const __m128 e1k = _mm_set1_ps((v0->x - v2->x) * (cy - v2->y)), e1d = _mm_set1_ps(v0->y - v2->y), e1x = _mm_set1_ps(v2->x);
+                const __m128 i0 = _mm_set1_ps(iw[0]), i1 = _mm_set1_ps(iw[1]), i2 = _mm_set1_ps(iw[2]);
+                const __m128 u0 = _mm_set1_ps(uw[0]), u1 = _mm_set1_ps(uw[1]), u2 = _mm_set1_ps(uw[2]);
+                const __m128 t0 = _mm_set1_ps(vw[0]), t1 = _mm_set1_ps(vw[1]), t2 = _mm_set1_ps(vw[2]);
+                const __m128 z0 = _mm_set1_ps(v0->z), z1 = _mm_set1_ps(v1->z), z2 = _mm_set1_ps(v2->z);
+                for (; px + 3 <= sx1; px += 4) {
+                    float fw0[4], fw1[4], fw2[4], fq[4], fiq[4], fu[4], fv[4], fz[4];
+                    __m128 cx = _mm_add_ps(_mm_cvtepi32_ps(_mm_setr_epi32(px, px + 1, px + 2, px + 3)), vhalf);
+                    __m128 w0 = _mm_mul_ps(_mm_sub_ps(e0k, _mm_mul_ps(e0d, _mm_sub_ps(cx, e0x))), vinv);
+                    __m128 w1 = _mm_mul_ps(_mm_sub_ps(e1k, _mm_mul_ps(e1d, _mm_sub_ps(cx, e1x))), vinv);
+                    __m128 w2 = _mm_sub_ps(_mm_sub_ps(vone, w0), w1);
+                    __m128 q = _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, i0), _mm_mul_ps(w1, i1)), _mm_mul_ps(w2, i2));
+                    __m128 iq = _mm_div_ps(vone, q);   /* (a lane with q 0 is skipped below) */
+                    _mm_storeu_ps(fw0, w0); _mm_storeu_ps(fw1, w1); _mm_storeu_ps(fw2, w2);
+                    _mm_storeu_ps(fq, q); _mm_storeu_ps(fiq, iq);
+                    _mm_storeu_ps(fu, _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, u0), _mm_mul_ps(w1, u1)), _mm_mul_ps(w2, u2)), iq));
+                    _mm_storeu_ps(fv, _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, t0), _mm_mul_ps(w1, t1)), _mm_mul_ps(w2, t2)), iq));
+                    _mm_storeu_ps(fz, _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, z0), _mm_mul_ps(w1, z1)), _mm_mul_ps(w2, z2)));
+                    for (int l = 0; l < 4; l++) {
+                        if (fw0[l] < 0 || fw1[l] < 0 || fw2[l] < 0) continue;
+                        if ((fw0[l] == 0 && !tl0) || (fw1[l] == 0 && !tl1) || (fw2[l] == 0 && !tl2)) continue;
+                        if (fq[l] == 0.0f) continue;
+                        tri_pixel(x, px + l, py, fw0[l], fw1[l], fw2[l], fiq[l], fu[l], fv[l], fz[l], 256, same, flat_i, flat_si, sep,
+                                  cw_, sw_, k);
+                    }
+                }
+            }
+#endif
+            for (; px <= sx1; px++) {
                 float cx = (float)px + 0.5f;
                 float w0 = edge(v1->x, v1->y, v2->x, v2->y, cx, cy) * inv_area;
                 float w1 = edge(v2->x, v2->y, v0->x, v0->y, cx, cy) * inv_area;
                 float w2 = 1.0f - w0 - w1;
-                float c[4], sc[3], q, iq, u, vv, z;
-                int ci[4], si[3], fg;
+                float q, iq, u, vv, z;
+                int fg;
                 if (w0 < 0 || w1 < 0 || w2 < 0) continue;
                 if ((w0 == 0 && !tl0) || (w1 == 0 && !tl1) || (w2 == 0 && !tl2)) continue;
                 q = w0 * iw[0] + w1 * iw[1] + w2 * iw[2];
@@ -1210,17 +1528,7 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
                 vv = (w0 * vw[0] + w1 * vw[1] + w2 * vw[2]) * iq;
                 z = w0 * v0->z + w1 * v1->z + w2 * v2->z;
                 fg = fog ? fog_i(x, (w0 * fw[0] + w1 * fw[1] + w2 * fw[2]) * iq) : 256;
-                if (same) {
-                    fragment_k(x, px, py, flat_i, sep ? flat_si : NULL, u, vv, z, fg, k);
-                    continue;
-                }
-                for (int i = 0; i < 4; i++) c[i] = (w0 * cw_[0][i] + w1 * cw_[1][i] + w2 * cw_[2][i]) * iq;
-                for (int i = 0; i < 4; i++) ci[i] = clamp255((int)(c[i] + 0.5f));   /* as fragment() */
-                if (sep) {
-                    for (int i = 0; i < 3; i++) sc[i] = (w0 * sw_[0][i] + w1 * sw_[1][i] + w2 * sw_[2][i]) * iq;
-                    for (int i = 0; i < 3; i++) si[i] = clamp255((int)(sc[i] + 0.5f));
-                }
-                fragment_k(x, px, py, ci, sep ? si : NULL, u, vv, z, fg, k);
+                tri_pixel(x, px, py, w0, w1, w2, iq, u, vv, z, fg, same, flat_i, flat_si, sep, cw_, sw_, k);
             }
         }
     }
