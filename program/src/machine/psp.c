@@ -38,6 +38,7 @@ psp *psp_create(void)
     map(p->cpu, PSP_SCRATCH_BASE, p->scratch, 0x10000u);   /* 16 KiB used; the page is 64 KiB */
     p->stop_import = -1;
     p->cur = -1;
+    p->cpu_mhz = PSP_CPU_MHZ_DEFAULT;
     p->language = 1;
     p->enter_button = 1;
     return p;
@@ -271,13 +272,13 @@ psp_run psp_run_steps(psp *p, uint64_t max_steps)
         }
         idle_since = p->vblanks;
         next = next_event_ns(p);
-        slice = next > p->now_ns ? (next - p->now_ns) * 2 / PSP_NS_PER_STEP_X2 + 1 : 1;
+        slice = next > p->now_ns ? psp_steps_for_ns(p, next - p->now_ns) + 1 : 1;
         if (slice > end - c->steps) slice = end - c->steps;
         if (slice > 200000) slice = 200000;
         before = c->steps;
         c->stop = ALG_RUNNING;
         alg_run(c, slice);
-        p->now_ns += (c->steps - before) * PSP_NS_PER_STEP_X2 / 2;
+        psp_advance(p, c->steps - before);
         if (c->stop == ALG_STOP_SYSCALL) {
             if (!psp_dispatch(p, c->stop_arg)) {
                 if (p->stop_import >= 0) return PSP_RUN_UNIMPLEMENTED;

@@ -72,12 +72,20 @@ static void ctrl_fill(psp *p, uint32_t a, uint32_t count)
 
 static void ctrl_peek_buffer_positive(psp *p) { ctrl_fill(p, ARG(0), ARG(1)); }
 
-/* Read waits for the next sample (taken at each vblank) */
+/* Read returns the newest sample (taken at each vblank) at once if it hasn't read it yet, and
+   otherwise waits for the next one (pspctrl.h: Read blocks, Peek doesn't). Waiting every time cost
+   the game a whole vblank each frame: it reads the pad between its vblank wait and drawing, and
+   ran at 30 frames a second where it asks for 60 (half speed, 2026-12-08). */
 static void ctrl_read_buffer_positive(psp *p)
 {
     uint32_t a = ARG(0), n = ARG(1);
     ctrl_fill(p, a, n);
     if (p->cur < 0 || p->in_call) return;
+    if (p->vblanks >= p->ctrl_next) {
+        p->ctrl_next = p->vblanks + 1;
+        return;
+    }
+    p->ctrl_next = p->vblanks + 2;   /* the next sample, which this read takes */
     p->th[p->cur].wait_a = (uint32_t)p->vblanks + 1;
     p->th[p->cur].wait_b = n;   /* the result once woken */
     k_block(p, W_VBLANK, 0, 0, 0, false);
@@ -113,10 +121,17 @@ static void rtc_get_current_clock_local_time(psp *p)
 /* ---- scePower, sceOpenPSID ---- */
 
 static void power_register_callback(psp *p) { hle_ret(p, 0); }
-static void power_get_cpu_clock_frequency_int(psp *p) { hle_ret(p, 222); }
+static void power_get_cpu_clock_frequency_int(psp *p) { hle_ret(p, p->cpu_mhz); }
+/* Unnamed in psplibdoc; the game calls it with (333, 333, 166) when scePowerGetCpuClockFrequencyInt
+   isn't 333 (US 0x088F0FC4): scePowerSetClockFrequency's arguments (PLL, CPU, bus), so the CPU
+   clock is the second. Kept at 222 the game's 60 fps frames didn't fit in a vblank and it ran at
+   half speed (one frame every 2.2 vblanks on the world map). */
 static void power_469989ad(psp *p)
 {
-    LOGI(SUB_MACHINE, "scePower_469989AD(0x%X, 0x%X, 0x%X): accepted", ARG(0), ARG(1), ARG(2));
+    uint32_t cpu = ARG(1);
+    LOGI(SUB_MACHINE, "scePower_469989AD(%u, %u, %u): CPU at %u MHz", ARG(0), ARG(1), ARG(2), cpu);
+    if (cpu < 1 || cpu > 333) { hle_ret(p, 0x80000102u); return; }
+    p->cpu_mhz = cpu;
     hle_ret(p, 0);
 }
 
@@ -309,12 +324,15 @@ static void dlg_start(psp *p, int d)
     p->dlg_params[d] = ARG(0);
 }
 
+#define SAVEDATA_BUSY_VBLANKS 40u   /* how long after a save-data call the game counts as busy with it */
+
 /* The save-data utility does its work at the start (machine/hle_savedata.c) and reports it when
    the dialog finishes, after two updates like the others. */
 static void savedata_init_start(psp *p)
 {
     uint32_t r;
     if (p->dlg_status[DLG_SAVEDATA] != 0) { hle_ret(p, 0x80110004u); return; }   /* one at a time */
+    p->savedata_until = p->vblanks + SAVEDATA_BUSY_VBLANKS;
     r = savedata_run(p, ARG(0));
     if (p->stop_msg[0]) return;
     dlg_start(p, DLG_SAVEDATA);
@@ -322,7 +340,14 @@ static void savedata_init_start(psp *p)
     hle_ret(p, 0);
 }
 
-static void savedata_get_status(psp *p) { dlg_get_status(p, DLG_SAVEDATA); }
+/* Every call notes that the game is busy with save data: Load Game asks for 4 files, each over 8
+   polls three vblanks apart and 3 more polls between them (USA, 2026-12-09), so 40 vblanks span
+   the gaps (SAVEDATA_BUSY_VBLANKS). */
+static void savedata_get_status(psp *p)
+{
+    p->savedata_until = p->vblanks + SAVEDATA_BUSY_VBLANKS;
+    dlg_get_status(p, DLG_SAVEDATA);
+}
 static void savedata_update(psp *p) { dlg_update(p, DLG_SAVEDATA); }
 static void savedata_shutdown_start(psp *p) { dlg_shutdown(p, DLG_SAVEDATA); }
 

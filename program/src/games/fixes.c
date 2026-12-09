@@ -46,6 +46,27 @@ static const fix fixes[] = {
        {{-0x14, 0x089A22C8u}, {-0x10, 0x089A22D0u}, {-0x0C, 0x089A2244u}, {-0x08, 0x089A2244u}, {-0x04, 0x089A2240u},
         {0, 0x089A2244u}, {0x04, 0x089A2244u}, {0x08, 0x089A2244u}, {0x0C, 0x089A2244u}},
        0x089A22C8u}}},
+    /* The bestiary from Final Fantasy IV's title menu: "error 0x80110327" and "Save data cannot be read.
+       Returning to the title screen" until a game was saved. It asks for the system data and the first
+       slot's files (ULUS10560FFIV/PLAYDATA.4); with no slot yet, the answer 0x80110327 makes status 6
+       (the result handler's table, US 0x08A6EDA0), and the bestiary (US +17DD24) jumps on status - 1
+       through its own table (US 0x08A759F0): status 1 carries on, every other status shows the code and
+       goes back to the title. The fix points status 6 at status 1's branch: the bestiary then opens
+       empty ("????????" for every monster, 0% slain), which is what a game without a save has seen
+       (2026-12-09). */
+    {"the bestiary opens with no game saved yet",
+     {{0x08A75A04u,   /* USA: the table's entry for status 6 (the whole table checked) */
+       {{-0x14, 0x08981DC4u}, {-0x10, 0x08981DCCu}, {-0x0C, 0x08981D54u}, {-0x08, 0x08981D54u}, {-0x04, 0x08981D54u},
+        {0, 0x08981D54u}, {0x04, 0x08981D54u}, {0x08, 0x08981D54u}, {0x0C, 0x08981D54u}},
+       0x08981DC4u},
+      {0x08A759F4u,   /* Europe */
+       {{-0x14, 0x08981DC4u}, {-0x10, 0x08981DCCu}, {-0x0C, 0x08981D54u}, {-0x08, 0x08981D54u}, {-0x04, 0x08981D54u},
+        {0, 0x08981D54u}, {0x04, 0x08981D54u}, {0x08, 0x08981D54u}, {0x0C, 0x08981D54u}},
+       0x08981DC4u},
+      {0x08A75B14u,   /* Japan */
+       {{-0x14, 0x08981F00u}, {-0x10, 0x08981F08u}, {-0x0C, 0x08981E90u}, {-0x08, 0x08981E90u}, {-0x04, 0x08981E90u},
+        {0, 0x08981E90u}, {0x04, 0x08981E90u}, {0x08, 0x08981E90u}, {0x0C, 0x08981E90u}},
+       0x08981F00u}}},
 };
 
 static bool word_at(alg_cpu *c, uint32_t a, uint32_t *w)

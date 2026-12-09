@@ -83,7 +83,7 @@ def input_string(events):
 
 # ---- scenarios -------------------------------------------------------------------------------------------
 # name: (vblanks, screenshot every, first screenshot, presses, versions or None[, options])
-# options: 'saves': the scenario must leave a save on the memory stick; 'from': start with the memory stick
+# options: 'free_from': the vblank the walker's scheme starts at (FREE_FROM otherwise); 'saves': the scenario must leave a save on the memory stick; 'from': start with the memory stick
 # that scenario left (it runs after it); 'draw_from': draw nothing before that vblank (--draw-from), which
 # runs a long scenario about five times faster and changes nothing else.
 # Start on "PRESS ANY BUTTON" opens the collection menu, confirm picks Final Fantasy IV, then New Game (or
@@ -92,11 +92,20 @@ def input_string(events):
 OPENING = presses([2400], START) + presses([2700], OK)
 
 # The save route, the same on every version (only confirm and cancel swap). Confirm every 12 vblanks
-# through the opening; free control in Baron Castle by 26,720 (Europe, USA) or 26,840 (Japan: longer
-# texts), so the walk starts at S. Cecil's tile (x, y at 0x08C4F5F8 / 0x08C4F5FA in the USA game) showed
-# the way. Each scene (Rosa, Cid, the maid, the night) lasts a different time per language, so the leg
-# after one ends against a wall (A, B, C) and the versions are in step again from there.
-S, A, B, C, T = 26870, 29230, 31600, 31940, 47080
+# through the opening, to Baron Castle's throne hall, where Cecil has control at (15,6) by about 15,000
+# (60 frames a second, 2026-12-09); from CASTLE the walker steers him by his tile (DESIGN.md, "Scripted
+# walking"): down the hall and the corridor, up into the West Tower (Rosa at (3,7)), out into the yard and
+# up past Cid (8,12) into the inner keep, where the maid stands below (8,4) until Cecil talks to her (the
+# walker holds confirm, which isn't a press, so the walk stops there for a pressed confirm at clock MAID),
+# and on to Cecil's bed at (4,5). The night, the morning and the prologue go by on confirm pulses; on the
+# world map the clock reaches SAVE_AT and the menu saves in Data 01. The clock stands still during a walk.
+# A `W60` leg after each scene: the game ignores the pad for a while after one.
+CASTLE = 15300
+CASTLE_WALK = ['D11', 'D11', 'L2', 'U6', 'L10', 'D7', 'W60', 'D14', 'D24', 'L8', 'U12', 'W60', 'U10',
+               'U4', 'R8', 'D5']
+MAID = CASTLE + 100
+TO_BED = ['W60', 'D7', 'W60', 'U5', 'R10', 'L4']
+SAVE_AT = MAID + 1500
 
 
 def save_menu(t):
@@ -104,21 +113,7 @@ def save_menu(t):
     return presses([t], TRIANGLE) + presses(range(t + 60, t + 188, 16), DOWN) + presses([t + 200, t + 500], OK)
 
 
-TO_SAVE = (OPENING + mash(3300, 26860, OK)
-           # throne-room hall down to 1F, row 11; left to the wall; up the stairs; left along the corridor
-           + dash(S, S + 300, DOWN) + dash(S + 301, S + 420, LEFT) + dash(S + 421, S + 510, UP)
-           + dash(S + 511, S + 660, LEFT)
-           # down the West Tower (Rosa) and out into the yard, to its south wall
-           + hold(S + 661, A, DOWN) + mash(S + 661, A, OK | BACK)
-           # two left, up past Cid into the maid's room, to its top wall
-           + dash(A + 1, A + 30, LEFT) + hold(A + 31, B, UP) + mash(A + 31, B, OK | BACK)
-           # right to (8,4); the maid speaks and leaves; down to the wall
-           + hold(B + 1, B + 40, RIGHT) + hold(B + 41, C, DOWN) + mash(B + 1, C, OK | BACK)
-           # up two, right into Cecil's room, left to the bed; the night, the morning, the prologue
-           + dash(C + 1, C + 25, UP) + dash(C + 26, C + 200, RIGHT) + hold(C + 201, C + 500, LEFT)
-           + mash(C + 201, 46900, OK | BACK)
-           # the world map (control at about 47,010, Japan 47,060): menu, Save, Data 01
-           + save_menu(T))
+TO_SAVE = OPENING + mash(3300, CASTLE, OK) + presses([MAID], OK) + save_menu(SAVE_AT)
 
 THREE = ['ULUS10560', 'ULES01521', 'NPJH50414']
 
@@ -243,24 +238,26 @@ def scenarios():
         'newgame': (7200, 300, 2400, OPENING + presses(range(3300, 7200, 150), OK), THREE),
         # saves in Data 01 from the world map (about 13 minutes of play); the FF4 title then puts the
         # cursor on Load Game
-        'save': (47800, 150, 47200, TO_SAVE, THREE, {'saves': True, 'draw_from': 47100}),
+        'save': (29000, 150, 28400, TO_SAVE, THREE,
+                 {'saves': True, 'draw_from': 28300, 'free_from': CASTLE, 'free_until': SAVE_AT,
+                  'walk': [(CASTLE + 50, CASTLE_WALK), (MAID + 100, TO_BED)], 'end_at': (107, 145)}),
         'load': (5200, 200, 3400, LOAD, THREE, {'from': 'save'}),
         # from the save: the Mist cave, the Mist Dragon, the village of Mist, Rydia and Titan; ends on the
-        # world map by the mountains at (108,105) (USA about 42,000 vblanks, Japan 51,000) and saves there
-        # over Data 01 (done at about 43,300, Japan 52,300)
-        'mist': (55000, 1000, 20000, LOAD + save_menu(SAVE_CLOCK) + overwrite(SAVE_CLOCK), THREE,
-                 {'from': 'save', 'draw_from': 19900, 'walk': [(4500, WORLD + CAVE + VILLAGE)], 'free_until': SAVE_CLOCK,
-                  'end_at': (108, 105), 'saves': True}),
+        # world map by the mountains at (108,104) (USA and Europe about 23,000 vblanks, Japan 31,000) and
+        # saves there over Data 01 (done at about 23,200, Japan 31,700; 60 frames a second, 2026-12-09)
+        'mist': (33000, 1000, 8000, LOAD + save_menu(SAVE_CLOCK) + overwrite(SAVE_CLOCK), THREE,
+                 {'from': 'save', 'draw_from': 7900, 'walk': [(4500, WORLD + CAVE + VILLAGE)], 'free_until': SAVE_CLOCK,
+                  'end_at': (108, 104), 'saves': True}),
         # from mist's save: across the desert to Kaipo, the inn, the night attack (the General and Baron's
         # soldiers); ends in the inn at the counter (15,8)
-        'kaipo': (30000, 500, 13000, LOAD, THREE,
-                  {'from': 'mist', 'draw_from': 12900, 'walk': [(4500, KAIPO)], 'end_at': (15, 8)}),
+        'kaipo': (18000, 500, 6500, LOAD, THREE,
+                  {'from': 'mist', 'draw_from': 6400, 'walk': [(4500, KAIPO)], 'end_at': (15, 8)}),
         # from the same memory stick: Kaipo again, then out of the inn to Rosa's sickbed, out of the town and
         # across the desert to the Underground Waterway, where Tellah joins on the ladder (7,16); on through
         # the waterway (the save room's camp scene), out to the world map and down the falls into Underground
         # Lake B1, where Cecil stops in the water at (20,12), short of Octomammoth
-        'waterway': (100000, 2000, 48000, LOAD + mash(8470, 8650, OK, 24), THREE,
-                     {'from': 'kaipo', 'draw_from': 47900, 'walk': LAKE_WALKS, 'flee_from': LAKE_FLEE,
+        'waterway': (40000, 2000, 24000, LOAD + mash(8470, 8650, OK, 24), THREE,
+                     {'from': 'kaipo', 'draw_from': 23900, 'walk': LAKE_WALKS, 'flee_from': LAKE_FLEE,
                       'end_at': (20, 12)}),
         # the collection's second and third games, from the same menu: Interlude's opening (the Lunar
         # Whale's crystal room, "I've found it") to Cecil's room in Baron, where it gives control
@@ -457,7 +454,7 @@ def run_scenario(ver, name, sc, cli, games, out, interp=False):
         busy = for_version([(0, 0, OK)], ver)[0][2]
         hold_ = for_version([(0, 0, OK | BACK)], ver)[0][2]   # walking with Cross held runs
         until = '-%d' % opt['free_until'] if opt.get('free_until') else ''
-        cmd += ['--free', '%X,!%X,!%X@%d%s' % (FIELD, BATTLE[ver], WINDOW, FREE_FROM, until), '--busy-input', '%X/12' % busy,
+        cmd += ['--free', '%X,!%X,!%X@%d%s' % (FIELD, BATTLE[ver], WINDOW, opt.get('free_from', FREE_FROM), until), '--busy-input', '%X/12' % busy,
                 '--idle', '%X&FF' % MIST[ver], '--settle', '300', '--walker', '%X,%X/%X' % (TILE, STEP, hold_)]
         for t, legs in opt['walk']:
             cmd += ['--walk', '%d:%s' % (t, ','.join(legs))]

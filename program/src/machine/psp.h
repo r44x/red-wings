@@ -31,7 +31,7 @@
 #define PSP_CALL_RETURN_ADDR (PSP_RAM_BASE + 0x110u)
 #define PSP_INTR_STACK_TOP (PSP_RAM_BASE + 0x20000u)
 
-#define PSP_NS_PER_STEP_X2 9u           /* 4.5 ns per instruction: 222 MHz, one instruction a cycle */
+#define PSP_CPU_MHZ_DEFAULT 222u        /* the clock at boot; one instruction a cycle */
 #define PSP_VBLANK_NS 16683333u         /* 59.94 Hz */
 
 #define K_MAX_THREADS 64
@@ -144,6 +144,11 @@ struct psp {
 
     /* time */
     uint64_t now_ns;
+    uint64_t ctrl_next;                /* the first vblank whose pad sample sceCtrlReadBufferPositive hasn't read */
+    uint64_t savedata_until;           /* the save-data utility was used lately: the vblank to which the window may
+                                          run the game faster (game/game_window.c) */
+    uint32_t cpu_mhz;                  /* the CPU clock the game set (scePower_469989AD): instructions per microsecond */
+    uint64_t step_frac;                /* what psp_advance carries over: ns x MHz short of a whole ns */
     uint64_t next_vblank_ns;
     uint64_t vblanks;
     uint64_t seq;
@@ -212,6 +217,17 @@ struct psp {
     int enter_button;        /* the console's confirm button: 0 circle, 1 cross */
     uint64_t vblank_limit;   /* psp_run_steps returns PSP_RUN_LIMIT once this many vblanks passed (0: none) */
 };
+
+/* The guest's clock moves with its instructions, one a cycle at the clock the game set: at 333 MHz a
+   vblank holds 5.55 million instructions, at 222 MHz 3.7 million. */
+static inline void psp_advance(psp *p, uint64_t steps)
+{
+    uint64_t t = steps * 1000u + p->step_frac;
+    p->now_ns += t / p->cpu_mhz;
+    p->step_frac = t % p->cpu_mhz;
+}
+
+static inline uint64_t psp_steps_for_ns(const psp *p, uint64_t ns) { return ns * p->cpu_mhz / 1000u; }
 
 psp *psp_create(void);
 void psp_destroy(psp *p);

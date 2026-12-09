@@ -679,12 +679,18 @@ static uint32_t clut_color(const ctx *x, uint32_t index)
    fixes fold away at compile time; k = 0 is the general case, every check made at run time. The same
    operations in the same order either way, so the pixels are the same. */
 enum {
-    K_HOT = 1,          /* textured, nearest, swizzled, modulated (tfx 0) with the texture's alpha, not
-                           doubled, separate specular, alpha and stencil tests, no depth test, not clear
-                           mode, blending (add), an 8888 target without write masks: most of the
+    K_HOT = 1,          /* textured with a 4- or 8-bit palette, modulated (tfx 0) with the texture's
+                           alpha, not doubled, the separate specular added (zero without LIGHT_MODE 1:
+                           the same pixels), the stencil test, not clear mode, blending (add), an 8888
+                           target without write masks, no fog, colour test or logic op: most of the
                            pixels of the field and battle scenes (newgame route, 2026-12-07) */
     K_PAL8 = 2,         /* with K_HOT: 8-bit palette indices; without, 4-bit */
-    K_BLEND_ALPHA = 4   /* with K_HOT: alpha, 1 - alpha; without, FIX A, FIX B */
+    K_BLEND_ALPHA = 4,  /* with K_HOT: alpha, 1 - alpha; with neither blend flag, FIX A, FIX B */
+    K_PLAIN = 8,        /* with K_HOT: the texture isn't swizzled */
+    K_BLEND_AFIX = 16,  /* with K_HOT: alpha, FIX B (the battle effects' glows, 2026-12-09) */
+    K_LIN = 32,         /* with K_HOT: bilinear filtering; without, nearest */
+    K_Z = 64,           /* with K_HOT: the depth test */
+    K_NOATEST = 128     /* with K_HOT: no alpha test */
 };
 
 /* One texel, (tx, ty) already wrapped or clamped. */
@@ -695,7 +701,7 @@ PIXEL_FN uint32_t texel_k(const ctx *x, int tx, int ty, unsigned k)
     const int tfmt = hot ? ((k & K_PAL8) ? 5 : 4) : x->tfmt;
     uint32_t bx = (uint32_t)tx * tbpp / 8, stride = x->tstride, off;
     const uint8_t *p;
-    if (hot || x->tswz) {
+    if (hot ? !(k & K_PLAIN) : x->tswz) {
         uint32_t blk = ((uint32_t)ty / 8) * (stride / 16) + bx / 16;
         off = blk * 128 + ((uint32_t)ty % 8) * 16 + bx % 16;
     } else {
@@ -731,7 +737,7 @@ static int ifloor(float f)
 
 PIXEL_FN uint32_t sample_k(const ctx *x, float u, float v, unsigned k)
 {
-    if ((k & K_HOT) || !x->linear) {
+    if ((k & K_HOT) ? !(k & K_LIN) : !x->linear) {
         int tx = ifloor(u), ty = ifloor(v);
         return texel_k(x, wrap(tx, x->tw, x->clamp_u), wrap(ty, x->th, x->clamp_v), k);
     }
@@ -739,10 +745,10 @@ PIXEL_FN uint32_t sample_k(const ctx *x, float u, float v, unsigned k)
         float fu = u - 0.5f, fv = v - 0.5f;
         int tx = ifloor(fu), ty = ifloor(fv);
         float ax = fu - (float)tx, ay = fv - (float)ty;
-        uint32_t t00 = texel(x, wrap(tx, x->tw, x->clamp_u), wrap(ty, x->th, x->clamp_v));
-        uint32_t t10 = texel(x, wrap(tx + 1, x->tw, x->clamp_u), wrap(ty, x->th, x->clamp_v));
-        uint32_t t01 = texel(x, wrap(tx, x->tw, x->clamp_u), wrap(ty + 1, x->th, x->clamp_v));
-        uint32_t t11 = texel(x, wrap(tx + 1, x->tw, x->clamp_u), wrap(ty + 1, x->th, x->clamp_v));
+        uint32_t t00 = texel_k(x, wrap(tx, x->tw, x->clamp_u), wrap(ty, x->th, x->clamp_v), k);
+        uint32_t t10 = texel_k(x, wrap(tx + 1, x->tw, x->clamp_u), wrap(ty, x->th, x->clamp_v), k);
+        uint32_t t01 = texel_k(x, wrap(tx, x->tw, x->clamp_u), wrap(ty + 1, x->th, x->clamp_v), k);
+        uint32_t t11 = texel_k(x, wrap(tx + 1, x->tw, x->clamp_u), wrap(ty + 1, x->th, x->clamp_v), k);
         uint32_t out = 0;
         for (int i = 0; i < 4; i++) {
             float a = (float)(t00 >> (8 * i) & 0xFF), b = (float)(t10 >> (8 * i) & 0xFF);
@@ -855,10 +861,11 @@ PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, f
 {
     const bool hot = (k & K_HOT) != 0;
     const bool clear = !hot && x->clear, tex = hot || x->tex, dbl = !hot && x->dbl, tcc = hot || x->tcc;
-    const bool atest = hot || x->atest, ste = hot || x->ste, ztest = !hot && x->ztest;
+    const bool atest = hot ? !(k & K_NOATEST) : x->atest, ste = hot || x->ste, ztest = hot ? (k & K_Z) != 0 : x->ztest;
     const int tfx = hot ? 0 : x->tfx, fbfmt = hot ? 3 : x->fbfmt, fbbpp = hot ? 4 : x->fbbpp;
     const bool b_alpha = hot ? (k & K_BLEND_ALPHA) != 0 : x->blend && x->bsrc == 2 && x->bdst == 3 && x->bop == 0;
-    const bool b_fix = hot ? !(k & K_BLEND_ALPHA) : x->blend && x->bsrc == 10 && x->bdst == 10 && x->bop == 0;
+    const bool b_afix = hot ? (k & K_BLEND_AFIX) != 0 : x->blend && x->bsrc == 2 && x->bdst == 10 && x->bop == 0;
+    const bool b_fix = hot ? !(k & (K_BLEND_ALPHA | K_BLEND_AFIX)) : x->blend && x->bsrc == 10 && x->bdst == 10 && x->bop == 0;
     const bool b_any = !hot && x->blend, masks = !hot && (x->cmask | x->amaskw);
     uint8_t *fp = x->fb + ((size_t)py * (size_t)x->fbw + (size_t)px) * (size_t)fbbpp;
     uint32_t dst = 0, out;
@@ -939,6 +946,11 @@ PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, f
             out = (uint32_t)col[3] << 24;
             for (int i = 0; i < 3; i++)
                 out |= div255((uint32_t)(col[i] * sa + (int)(dst >> (8 * i) & 0xFF) * (255 - sa))) << (8 * i);
+        } else if (b_afix) {   /* alpha, FIX B, add: as the general case below computes it */
+            int sa = col[3];
+            out = (uint32_t)col[3] << 24;
+            for (int i = 0; i < 3; i++)
+                out |= (uint32_t)clamp255((col[i] * sa + (int)(dst >> (8 * i) & 0xFF) * (int)(x->bfb >> (8 * i) & 0xFF)) / 255) << (8 * i);
         } else if (b_fix) {   /* FIX A, FIX B, add */
             out = (uint32_t)col[3] << 24;
             for (int i = 0; i < 3; i++)
@@ -963,7 +975,13 @@ PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, f
         }
     }
     if (!hot && x->lop) out = logic_op(x->lopv, out, dst);
+    /* The target's alpha is its stencil: with the test on it gets the stencil operation's result,
+       with it off it keeps what it held (outside clear mode). The opening's scrolling text (stencil 1
+       cleared into its box, a black full-screen sprite drawn with the test off, the text drawn where
+       the stencil is 1) and the field menu's party panel showed only if the sprite left the stencil
+       alone (USA, 2026-12-09). */
     if (ste) out = (out & 0xFFFFFFu) | wa << 24;
+    else if (fbfmt != 0) out = (out & 0xFFFFFFu) | (dst & 0xFF000000u);
     /* write masks: a set bit keeps the old value */
     if (masks) {
         out = (out & ~x->cmask) | (dst & x->cmask);
@@ -1207,27 +1225,163 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
 }
 
 /* The states most pixels are drawn in get their own loop (K_HOT): 72% of the drawing time on the
-   newgame route went to these triangles; their own loops take about 4% off it, one thread. */
+   newgame route went to these triangles; their own loops take about 4% off it, one thread. The Mist
+   Dragon's battle (2026-12-09) draws most of its pixels bilinear, depth-tested and with alpha, FIX B
+   (its glows), or without separate specular or swizzling; those went through the general loop. */
 static bool hot_state(const ctx *x)
 {
-    return x->tex && !x->linear && x->tswz && x->tfx == 0 && x->tcc && !x->dbl && x->sep && x->atest && x->ste &&
-           !x->ztest && !x->clear && x->fbfmt == 3 && x->fbbpp == 4 && !x->cmask && !x->amaskw && x->blend &&
-           !x->fog && !x->ctest && !x->lop &&
-           x->bop == 0 && ((x->bsrc == 2 && x->bdst == 3) || (x->bsrc == 10 && x->bdst == 10)) &&
+    return x->tex && x->tfx == 0 && x->tcc && !x->dbl && x->ste &&
+           !x->clear && x->fbfmt == 3 && x->fbbpp == 4 && !x->cmask && !x->amaskw && x->blend &&
+           !x->fog && !x->ctest && !x->lop && x->bop == 0 &&
+           ((x->bsrc == 2 && x->bdst == 3) || (x->bsrc == 10 && x->bdst == 10) || (x->bsrc == 2 && x->bdst == 10)) &&
            ((x->tfmt == 5 && x->tbpp == 8) || (x->tfmt == 4 && x->tbpp == 4));
 }
 
-static void tri_pal8_alpha(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT | K_PAL8 | K_BLEND_ALPHA); }
-static void tri_pal8_fix(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT | K_PAL8); }
-static void tri_pal4_alpha(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT | K_BLEND_ALPHA); }
-static void tri_pal4_fix(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT); }
+/* One loop for each combination of the K_ flags (pal8, plain, blend, bilinear, depth test, no alpha
+   test), indexed as hot_index makes it. */
+#define HOT_TRI(n, kk) static void tri_hot_##n(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, kk); }
+HOT_TRI(0, K_HOT)
+HOT_TRI(1, K_HOT | K_PAL8)
+HOT_TRI(2, K_HOT | K_PLAIN)
+HOT_TRI(3, K_HOT | K_PAL8 | K_PLAIN)
+HOT_TRI(4, K_HOT | K_BLEND_ALPHA)
+HOT_TRI(5, K_HOT | K_PAL8 | K_BLEND_ALPHA)
+HOT_TRI(6, K_HOT | K_PLAIN | K_BLEND_ALPHA)
+HOT_TRI(7, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA)
+HOT_TRI(8, K_HOT | K_BLEND_AFIX)
+HOT_TRI(9, K_HOT | K_PAL8 | K_BLEND_AFIX)
+HOT_TRI(10, K_HOT | K_PLAIN | K_BLEND_AFIX)
+HOT_TRI(11, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX)
+HOT_TRI(16, K_HOT | K_LIN)
+HOT_TRI(17, K_HOT | K_PAL8 | K_LIN)
+HOT_TRI(18, K_HOT | K_PLAIN | K_LIN)
+HOT_TRI(19, K_HOT | K_PAL8 | K_PLAIN | K_LIN)
+HOT_TRI(20, K_HOT | K_BLEND_ALPHA | K_LIN)
+HOT_TRI(21, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_LIN)
+HOT_TRI(22, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN)
+HOT_TRI(23, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_LIN)
+HOT_TRI(24, K_HOT | K_BLEND_AFIX | K_LIN)
+HOT_TRI(25, K_HOT | K_PAL8 | K_BLEND_AFIX | K_LIN)
+HOT_TRI(26, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN)
+HOT_TRI(27, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_LIN)
+HOT_TRI(32, K_HOT | K_Z)
+HOT_TRI(33, K_HOT | K_PAL8 | K_Z)
+HOT_TRI(34, K_HOT | K_PLAIN | K_Z)
+HOT_TRI(35, K_HOT | K_PAL8 | K_PLAIN | K_Z)
+HOT_TRI(36, K_HOT | K_BLEND_ALPHA | K_Z)
+HOT_TRI(37, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_Z)
+HOT_TRI(38, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_Z)
+HOT_TRI(39, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_Z)
+HOT_TRI(40, K_HOT | K_BLEND_AFIX | K_Z)
+HOT_TRI(41, K_HOT | K_PAL8 | K_BLEND_AFIX | K_Z)
+HOT_TRI(42, K_HOT | K_PLAIN | K_BLEND_AFIX | K_Z)
+HOT_TRI(43, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_Z)
+HOT_TRI(48, K_HOT | K_LIN | K_Z)
+HOT_TRI(49, K_HOT | K_PAL8 | K_LIN | K_Z)
+HOT_TRI(50, K_HOT | K_PLAIN | K_LIN | K_Z)
+HOT_TRI(51, K_HOT | K_PAL8 | K_PLAIN | K_LIN | K_Z)
+HOT_TRI(52, K_HOT | K_BLEND_ALPHA | K_LIN | K_Z)
+HOT_TRI(53, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_LIN | K_Z)
+HOT_TRI(54, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z)
+HOT_TRI(55, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z)
+HOT_TRI(56, K_HOT | K_BLEND_AFIX | K_LIN | K_Z)
+HOT_TRI(57, K_HOT | K_PAL8 | K_BLEND_AFIX | K_LIN | K_Z)
+HOT_TRI(58, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z)
+HOT_TRI(59, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z)
+HOT_TRI(64, K_HOT | K_NOATEST)
+HOT_TRI(65, K_HOT | K_PAL8 | K_NOATEST)
+HOT_TRI(66, K_HOT | K_PLAIN | K_NOATEST)
+HOT_TRI(67, K_HOT | K_PAL8 | K_PLAIN | K_NOATEST)
+HOT_TRI(68, K_HOT | K_BLEND_ALPHA | K_NOATEST)
+HOT_TRI(69, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_NOATEST)
+HOT_TRI(70, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_NOATEST)
+HOT_TRI(71, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_NOATEST)
+HOT_TRI(72, K_HOT | K_BLEND_AFIX | K_NOATEST)
+HOT_TRI(73, K_HOT | K_PAL8 | K_BLEND_AFIX | K_NOATEST)
+HOT_TRI(74, K_HOT | K_PLAIN | K_BLEND_AFIX | K_NOATEST)
+HOT_TRI(75, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_NOATEST)
+HOT_TRI(80, K_HOT | K_LIN | K_NOATEST)
+HOT_TRI(81, K_HOT | K_PAL8 | K_LIN | K_NOATEST)
+HOT_TRI(82, K_HOT | K_PLAIN | K_LIN | K_NOATEST)
+HOT_TRI(83, K_HOT | K_PAL8 | K_PLAIN | K_LIN | K_NOATEST)
+HOT_TRI(84, K_HOT | K_BLEND_ALPHA | K_LIN | K_NOATEST)
+HOT_TRI(85, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_LIN | K_NOATEST)
+HOT_TRI(86, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_NOATEST)
+HOT_TRI(87, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_NOATEST)
+HOT_TRI(88, K_HOT | K_BLEND_AFIX | K_LIN | K_NOATEST)
+HOT_TRI(89, K_HOT | K_PAL8 | K_BLEND_AFIX | K_LIN | K_NOATEST)
+HOT_TRI(90, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_NOATEST)
+HOT_TRI(91, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_LIN | K_NOATEST)
+HOT_TRI(96, K_HOT | K_Z | K_NOATEST)
+HOT_TRI(97, K_HOT | K_PAL8 | K_Z | K_NOATEST)
+HOT_TRI(98, K_HOT | K_PLAIN | K_Z | K_NOATEST)
+HOT_TRI(99, K_HOT | K_PAL8 | K_PLAIN | K_Z | K_NOATEST)
+HOT_TRI(100, K_HOT | K_BLEND_ALPHA | K_Z | K_NOATEST)
+HOT_TRI(101, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_Z | K_NOATEST)
+HOT_TRI(102, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_Z | K_NOATEST)
+HOT_TRI(103, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_Z | K_NOATEST)
+HOT_TRI(104, K_HOT | K_BLEND_AFIX | K_Z | K_NOATEST)
+HOT_TRI(105, K_HOT | K_PAL8 | K_BLEND_AFIX | K_Z | K_NOATEST)
+HOT_TRI(106, K_HOT | K_PLAIN | K_BLEND_AFIX | K_Z | K_NOATEST)
+HOT_TRI(107, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_Z | K_NOATEST)
+HOT_TRI(112, K_HOT | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(113, K_HOT | K_PAL8 | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(114, K_HOT | K_PLAIN | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(115, K_HOT | K_PAL8 | K_PLAIN | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(116, K_HOT | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(117, K_HOT | K_PAL8 | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(118, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(119, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(120, K_HOT | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(121, K_HOT | K_PAL8 | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(122, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(123, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
+#undef HOT_TRI
+
+static int hot_index(const ctx *x)
+{
+    int blend = x->bsrc == 10 ? 0 : x->bdst == 3 ? 1 : 2;
+    return (x->tfmt == 5 ? 1 : 0) | (x->tswz ? 0 : 2) | blend << 2 | (x->linear ? 16 : 0) | (x->ztest ? 32 : 0) | (x->atest ? 0 : 64);
+}
 
 static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
 {
+    static void (*const hot[128])(ctx *, const vtx *, const vtx *, const vtx *) = {
+        tri_hot_0, tri_hot_1, tri_hot_2, tri_hot_3,
+        tri_hot_4, tri_hot_5, tri_hot_6, tri_hot_7,
+        tri_hot_8, tri_hot_9, tri_hot_10, tri_hot_11,
+        NULL, NULL, NULL, NULL,
+        tri_hot_16, tri_hot_17, tri_hot_18, tri_hot_19,
+        tri_hot_20, tri_hot_21, tri_hot_22, tri_hot_23,
+        tri_hot_24, tri_hot_25, tri_hot_26, tri_hot_27,
+        NULL, NULL, NULL, NULL,
+        tri_hot_32, tri_hot_33, tri_hot_34, tri_hot_35,
+        tri_hot_36, tri_hot_37, tri_hot_38, tri_hot_39,
+        tri_hot_40, tri_hot_41, tri_hot_42, tri_hot_43,
+        NULL, NULL, NULL, NULL,
+        tri_hot_48, tri_hot_49, tri_hot_50, tri_hot_51,
+        tri_hot_52, tri_hot_53, tri_hot_54, tri_hot_55,
+        tri_hot_56, tri_hot_57, tri_hot_58, tri_hot_59,
+        NULL, NULL, NULL, NULL,
+        tri_hot_64, tri_hot_65, tri_hot_66, tri_hot_67,
+        tri_hot_68, tri_hot_69, tri_hot_70, tri_hot_71,
+        tri_hot_72, tri_hot_73, tri_hot_74, tri_hot_75,
+        NULL, NULL, NULL, NULL,
+        tri_hot_80, tri_hot_81, tri_hot_82, tri_hot_83,
+        tri_hot_84, tri_hot_85, tri_hot_86, tri_hot_87,
+        tri_hot_88, tri_hot_89, tri_hot_90, tri_hot_91,
+        NULL, NULL, NULL, NULL,
+        tri_hot_96, tri_hot_97, tri_hot_98, tri_hot_99,
+        tri_hot_100, tri_hot_101, tri_hot_102, tri_hot_103,
+        tri_hot_104, tri_hot_105, tri_hot_106, tri_hot_107,
+        NULL, NULL, NULL, NULL,
+        tri_hot_112, tri_hot_113, tri_hot_114, tri_hot_115,
+        tri_hot_116, tri_hot_117, tri_hot_118, tri_hot_119,
+        tri_hot_120, tri_hot_121, tri_hot_122, tri_hot_123,
+        NULL, NULL, NULL, NULL,
+    };
     if (hot_state(x)) {
-        bool pal8 = x->tfmt == 5, alpha = x->bsrc == 2;
-        if (pal8) (alpha ? tri_pal8_alpha : tri_pal8_fix)(x, v0, v1, v2);
-        else (alpha ? tri_pal4_alpha : tri_pal4_fix)(x, v0, v1, v2);
+        hot[hot_index(x)](x, v0, v1, v2);
         return;
     }
     triangle_k(x, v0, v1, v2, 0);
@@ -1379,7 +1533,7 @@ static bool setup(raster *r, ctx *x, const vfmt *f)
     x->cmsk = r->reg[0xDA] & 0xFFFFFF;
     x->lop = r->reg[0x28] & 1;
     x->lopv = (int)(r->reg[0xE6] & 15);
-    x->need_dst = x->blend || x->cmask || x->amaskw || x->ste || x->lop;
+    x->need_dst = x->blend || x->cmask || x->amaskw || x->ste || x->lop || x->fbfmt != 0;   /* fbfmt != 0: the alpha kept */
     return true;
 }
 

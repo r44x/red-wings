@@ -398,7 +398,7 @@ void k_call_guest(psp *p, uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, ui
         c->stop = ALG_RUNNING;
         alg_run(c, 1000000);
         budget += c->steps - before;
-        p->now_ns += (c->steps - before) * PSP_NS_PER_STEP_X2 / 2;
+        psp_advance(p, c->steps - before);
         if (c->stop == ALG_STOP_STEPS) continue;
         if (c->stop == ALG_STOP_SYSCALL && c->stop_arg == PSP_SC_CALL_RETURN) break;
         if (c->stop == ALG_STOP_SYSCALL && psp_dispatch(p, c->stop_arg)) continue;

@@ -4,7 +4,9 @@
    The guest's clock only advances with its instructions (machine/psp.h), so the window paces it: a
    timer of one vblank per turn, nudged by up to 0.5% to keep the sound card's queue near its target,
    so picture and sound stay in step without either drifting. A slow turn is not caught up: the game
-   slows down instead of skipping frames.
+   slows down instead of skipping frames. While the game is busy with save data (the Load Game
+   screen, saving), a turn runs FAST_SAVEDATA vblanks: the game only polls the utility then, three
+   vblanks a poll, and Load Game's 1.6 s of polling takes 0.4 s. The extra vblanks' sound is dropped.
    Development switches: RW_GAME_SHOT=<file.bmp> saves the window at vblank RW_GAME_SHOT_AT (default
    600) and quits; RW_GAME_QUIT_AT=<vblank> quits there (timing runs, the log says how long a vblank
    took). */
@@ -40,6 +42,7 @@ static const uint32_t ctrl_bits[INPUT_KEYS] = {0x0010, 0x0040, 0x0080, 0x0020, 0
                                                0x8000, 0x1000, 0x0100, 0x0200, 0x0008, 0x0001};
 
 #define QUEUE_TARGET_MS 60.0   /* sound queued ahead: enough to ride out a slow turn */
+#define FAST_SAVEDATA 4        /* vblanks a turn while the game is busy with save data */
 
 typedef struct {
     psp *p;
@@ -295,7 +298,7 @@ int game_window_run(const game_args *a)
         }
         if (!open) {
             uint64_t t0 = SDL_GetTicksNS(), dt;
-            psp_run why;
+            psp_run why = PSP_RUN_LIMIT;
             uint32_t b = 0;
             message_page();
             if (ovh_page_shown()) memset(&pad, 0, sizeof pad);   /* the page has the input, the game none */
@@ -313,8 +316,16 @@ int game_window_run(const game_args *a)
                 G.p->ly = (uint8_t)(y < 1 ? 1 : y);
             }
             if (psp_render_scale(G.p) != G.scale) psp_set_render_scale(G.p, G.scale);
-            G.p->vblank_limit = G.p->vblanks + 1;
-            why = psp_run_steps(G.p, UINT64_MAX / 2);
+            {
+                int n = G.p->vblanks < G.p->savedata_until ? FAST_SAVEDATA : 1;
+                for (int k = 0; k < n; k++) {
+                    if (k == 1) G.p->audio_out = NULL;   /* the extra vblanks are silent */
+                    G.p->vblank_limit = G.p->vblanks + 1;
+                    why = psp_run_steps(G.p, UINT64_MAX / 2);
+                    if (why != PSP_RUN_LIMIT) break;
+                }
+                G.p->audio_out = sound_push;
+            }
             dt = SDL_GetTicksNS() - t0;
             work_ns += dt;
             if (dt > worst_ns) worst_ns = dt;
