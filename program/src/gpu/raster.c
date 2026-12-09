@@ -1948,7 +1948,12 @@ static bool setup(raster *r, ctx *x, const vfmt *f)
 #define GLYPH_PTR   0x08C4A1E8u   /* where the game keeps the glyph cache's address */
 #define GLYPH_SIZE  512
 #define GLYPH_BYTES (GLYPH_SIZE * GLYPH_SIZE / 2)
-#define GLYPH_CONTRAST 2.6f       /* by eye on Latin letters and kanji: 1.8 looked smudged to the user, 3.5 stepped (2026-12-09) */
+/* The edge: coverage around GLYPH_MID becomes half, GLYPH_CONTRAST times steeper. Above half
+   (160 of 255) the strokes stay as thin as the PSP's and keep some grey shading; the user chose it
+   from six versions (2026-12-09): at 127.5 with 2.6 or 4 they looked too bold and flat, with no
+   added contrast smudged. */
+#define GLYPH_CONTRAST 2.0f
+#define GLYPH_MID 160.0f
 
 struct raster_glyphs {
     uint32_t addr;
@@ -1999,7 +2004,7 @@ static void glyphs_redo(raster_glyphs *g, int x0, int y0, int x1, int y1)
                 }
                 c += wy[j] * a;
             }
-            c = (c - 127.5f) * GLYPH_CONTRAST + 127.5f;
+            c = (c - GLYPH_MID) * GLYPH_CONTRAST + 127.5f;
             v = (int)(c + 0.5f);
             g->out[(size_t)oy * (2 * GLYPH_SIZE) + (size_t)ox] = g->to_index[v < 0 ? 0 : v > 255 ? 255 : v];
         }
