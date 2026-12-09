@@ -12,7 +12,7 @@ Play *Final Fantasy IV: The Complete Collection* natively on Windows and Linux. 
 - An in-game menu (**F1**) for video, audio, controls and saves
 - Saves work as on the PSP, kept in a folder you can back up
 
-Red Wings is at an **early stage**. Automated tests play *Final Fantasy IV* from the opening through Baron, the Mist cave and Kaipo on every version, with saving and loading, but nobody has played a whole game through yet. *Interlude* and *The After Years* haven't been tried.
+Red Wings is at an **early stage**. Automated tests play *Final Fantasy IV* from the opening through Baron, the Mist cave, Kaipo and the Underground Waterway on every version, with saving and loading, and start *Interlude* and *The After Years*. Nobody has played a whole game through yet.
 
 ## Supported versions
 
@@ -32,7 +32,7 @@ Other versions and other games are refused with a message saying why.
 
 ## Download
 
-There's no release yet. When the first pre-release is out, it will be on the [Releases page](https://github.com/r44x/red-wings/releases): a zip for Windows (nothing to install; the portable zip keeps everything next to `rw.exe`) and an AppImage for Linux. Red Wings will also work with [RecompLauncher](https://recomplauncher.com), which installs, sets up and updates it for you: pick your disc and its decrypted `EBOOT.BIN`, then press Play.
+Get the latest pre-release from the [Releases page](https://github.com/r44x/red-wings/releases): a zip for Windows (nothing to install; the portable zip keeps everything next to `rw.exe`), and an AppImage or a tarball for Linux. Red Wings also works with [RecompLauncher](https://recomplauncher.com), which installs, sets up and updates it for you: pick your disc and its decrypted `EBOOT.BIN`, then press Play.
 
 ## Play
 
