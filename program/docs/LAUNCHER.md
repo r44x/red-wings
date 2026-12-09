@@ -6,7 +6,7 @@ The launcher is the window that opens first. The player picks a game and its ver
 - how a version is recompiled;
 - how a version is played.
 
-The template provides everything else: the look, the cartridges, navigation, the Version dropdown, the options, progress, the quit confirmation and the F1 overlay over it.
+The template provides everything else: the look, the cartridges, navigation, the Version dropdown, the options, progress and the quit confirmation. The F1 overlay is not part of it: it opens only in the game window (the user, 2026-12-09), and in the launcher F1 and L3+R3 do nothing.
 
 ## The boards
 
@@ -86,7 +86,8 @@ The template provides everything else: the look, the cartridges, navigation, the
 - **Mouse:** clicks work everywhere, and the wheel scrolls the shelf.
   - **Hover** (the user, 2026-12-06): what is under the mouse gets a brighter background, never the ring: buttons, dropdowns, the dialog's buttons, the close button and the cartridges. The focus moves only with a click or a key, as in the overlay.
   - **The focus ring shows only after a key or a pad** (the user, 2026-12-06). A click moves the focus without a ring, and hides the ring until the next key or pad press; that first arrow press only shows where the focus is, without moving it. So a confirmation opened by a click (the close button, the window's own) has no ring. The overlay does the same. At start the ring is on the selected cartridge, as on the boards.
-- **Gamepad:** D-pad or left stick, A, B. F1 or L3+R3 opens the overlay. Esc never does.
+- **Gamepad:** D-pad or left stick, A, B.
+- **No overlay here** (the user, 2026-12-09): F1 and L3+R3 do nothing in the launcher (`launcher_gui.c` drops them before the overlay host sees them); the overlay opens only in the game window. Esc never opens it anywhere.
 
 ## Versions and cartridges
 
