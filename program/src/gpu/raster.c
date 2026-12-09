@@ -679,7 +679,7 @@ static uint32_t clut_color(const ctx *x, uint32_t index)
    fixes fold away at compile time; k = 0 is the general case, every check made at run time. The same
    operations in the same order either way, so the pixels are the same. */
 enum {
-    K_HOT = 1,          /* textured with a 4- or 8-bit palette, modulated (tfx 0) with the texture's
+    K_HOT = 1,          /* textured (a 4- or 8-bit palette, or RGB565 with K_T565), modulated (tfx 0) with the texture's
                            alpha, not doubled, the separate specular added (zero without LIGHT_MODE 1:
                            the same pixels), the stencil test, not clear mode, blending (add), an 8888
                            target without write masks, no fog, colour test or logic op: most of the
@@ -690,15 +690,17 @@ enum {
     K_BLEND_AFIX = 16,  /* with K_HOT: alpha, FIX B (the battle effects' glows, 2026-12-09) */
     K_LIN = 32,         /* with K_HOT: bilinear filtering; without, nearest */
     K_Z = 64,           /* with K_HOT: the depth test */
-    K_NOATEST = 128     /* with K_HOT: no alpha test */
+    K_NOATEST = 128,    /* with K_HOT: no alpha test */
+    K_T565 = 256        /* with K_HOT: a 16-bit RGB565 texture, not a palette (the Mist cave's walls and
+                           floors: 99% of the general loop's pixels on the mist route, 2026-12-09) */
 };
 
 /* One texel, (tx, ty) already wrapped or clamped. */
 PIXEL_FN uint32_t texel_k(const ctx *x, int tx, int ty, unsigned k)
 {
     const bool hot = (k & K_HOT) != 0;
-    const uint32_t tbpp = hot ? ((k & K_PAL8) ? 8u : 4u) : x->tbpp;
-    const int tfmt = hot ? ((k & K_PAL8) ? 5 : 4) : x->tfmt;
+    const uint32_t tbpp = hot ? ((k & K_T565) ? 16u : (k & K_PAL8) ? 8u : 4u) : x->tbpp;
+    const int tfmt = hot ? ((k & K_T565) ? 0 : (k & K_PAL8) ? 5 : 4) : x->tfmt;
     uint32_t bx = (uint32_t)tx * tbpp / 8, stride = x->tstride, off;
     const uint8_t *p;
     if (hot ? !(k & K_PLAIN) : x->tswz) {
@@ -1234,7 +1236,7 @@ static bool hot_state(const ctx *x)
            !x->clear && x->fbfmt == 3 && x->fbbpp == 4 && !x->cmask && !x->amaskw && x->blend &&
            !x->fog && !x->ctest && !x->lop && x->bop == 0 &&
            ((x->bsrc == 2 && x->bdst == 3) || (x->bsrc == 10 && x->bdst == 10) || (x->bsrc == 2 && x->bdst == 10)) &&
-           ((x->tfmt == 5 && x->tbpp == 8) || (x->tfmt == 4 && x->tbpp == 4));
+           ((x->tfmt == 5 && x->tbpp == 8) || (x->tfmt == 4 && x->tbpp == 4) || (x->tfmt == 0 && x->tbpp == 16));
 }
 
 /* One loop for each combination of the K_ flags (pal8, plain, blend, bilinear, depth test, no alpha
@@ -1336,17 +1338,66 @@ HOT_TRI(120, K_HOT | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
 HOT_TRI(121, K_HOT | K_PAL8 | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
 HOT_TRI(122, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
 HOT_TRI(123, K_HOT | K_PAL8 | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST)
+HOT_TRI(128, K_HOT | K_T565)
+HOT_TRI(130, K_HOT | K_PLAIN | K_T565)
+HOT_TRI(132, K_HOT | K_BLEND_ALPHA | K_T565)
+HOT_TRI(134, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_T565)
+HOT_TRI(136, K_HOT | K_BLEND_AFIX | K_T565)
+HOT_TRI(138, K_HOT | K_PLAIN | K_BLEND_AFIX | K_T565)
+HOT_TRI(144, K_HOT | K_LIN | K_T565)
+HOT_TRI(146, K_HOT | K_PLAIN | K_LIN | K_T565)
+HOT_TRI(148, K_HOT | K_BLEND_ALPHA | K_LIN | K_T565)
+HOT_TRI(150, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_T565)
+HOT_TRI(152, K_HOT | K_BLEND_AFIX | K_LIN | K_T565)
+HOT_TRI(154, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_T565)
+HOT_TRI(160, K_HOT | K_Z | K_T565)
+HOT_TRI(162, K_HOT | K_PLAIN | K_Z | K_T565)
+HOT_TRI(164, K_HOT | K_BLEND_ALPHA | K_Z | K_T565)
+HOT_TRI(166, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_Z | K_T565)
+HOT_TRI(168, K_HOT | K_BLEND_AFIX | K_Z | K_T565)
+HOT_TRI(170, K_HOT | K_PLAIN | K_BLEND_AFIX | K_Z | K_T565)
+HOT_TRI(176, K_HOT | K_LIN | K_Z | K_T565)
+HOT_TRI(178, K_HOT | K_PLAIN | K_LIN | K_Z | K_T565)
+HOT_TRI(180, K_HOT | K_BLEND_ALPHA | K_LIN | K_Z | K_T565)
+HOT_TRI(182, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z | K_T565)
+HOT_TRI(184, K_HOT | K_BLEND_AFIX | K_LIN | K_Z | K_T565)
+HOT_TRI(186, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_T565)
+HOT_TRI(192, K_HOT | K_NOATEST | K_T565)
+HOT_TRI(194, K_HOT | K_PLAIN | K_NOATEST | K_T565)
+HOT_TRI(196, K_HOT | K_BLEND_ALPHA | K_NOATEST | K_T565)
+HOT_TRI(198, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_NOATEST | K_T565)
+HOT_TRI(200, K_HOT | K_BLEND_AFIX | K_NOATEST | K_T565)
+HOT_TRI(202, K_HOT | K_PLAIN | K_BLEND_AFIX | K_NOATEST | K_T565)
+HOT_TRI(208, K_HOT | K_LIN | K_NOATEST | K_T565)
+HOT_TRI(210, K_HOT | K_PLAIN | K_LIN | K_NOATEST | K_T565)
+HOT_TRI(212, K_HOT | K_BLEND_ALPHA | K_LIN | K_NOATEST | K_T565)
+HOT_TRI(214, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_NOATEST | K_T565)
+HOT_TRI(216, K_HOT | K_BLEND_AFIX | K_LIN | K_NOATEST | K_T565)
+HOT_TRI(218, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_NOATEST | K_T565)
+HOT_TRI(224, K_HOT | K_Z | K_NOATEST | K_T565)
+HOT_TRI(226, K_HOT | K_PLAIN | K_Z | K_NOATEST | K_T565)
+HOT_TRI(228, K_HOT | K_BLEND_ALPHA | K_Z | K_NOATEST | K_T565)
+HOT_TRI(230, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_Z | K_NOATEST | K_T565)
+HOT_TRI(232, K_HOT | K_BLEND_AFIX | K_Z | K_NOATEST | K_T565)
+HOT_TRI(234, K_HOT | K_PLAIN | K_BLEND_AFIX | K_Z | K_NOATEST | K_T565)
+HOT_TRI(240, K_HOT | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_TRI(242, K_HOT | K_PLAIN | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_TRI(244, K_HOT | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_TRI(246, K_HOT | K_PLAIN | K_BLEND_ALPHA | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_TRI(248, K_HOT | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST | K_T565)
+HOT_TRI(250, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST | K_T565)
 #undef HOT_TRI
 
 static int hot_index(const ctx *x)
 {
     int blend = x->bsrc == 10 ? 0 : x->bdst == 3 ? 1 : 2;
-    return (x->tfmt == 5 ? 1 : 0) | (x->tswz ? 0 : 2) | blend << 2 | (x->linear ? 16 : 0) | (x->ztest ? 32 : 0) | (x->atest ? 0 : 64);
+    return (x->tfmt == 5 ? 1 : 0) | (x->tswz ? 0 : 2) | blend << 2 | (x->linear ? 16 : 0) | (x->ztest ? 32 : 0) | (x->atest ? 0 : 64) |
+           (x->tfmt == 0 ? 128 : 0);
 }
 
 static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
 {
-    static void (*const hot[128])(ctx *, const vtx *, const vtx *, const vtx *) = {
+    static void (*const hot[256])(ctx *, const vtx *, const vtx *, const vtx *) = {
         tri_hot_0, tri_hot_1, tri_hot_2, tri_hot_3,
         tri_hot_4, tri_hot_5, tri_hot_6, tri_hot_7,
         tri_hot_8, tri_hot_9, tri_hot_10, tri_hot_11,
@@ -1378,6 +1429,38 @@ static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
         tri_hot_112, tri_hot_113, tri_hot_114, tri_hot_115,
         tri_hot_116, tri_hot_117, tri_hot_118, tri_hot_119,
         tri_hot_120, tri_hot_121, tri_hot_122, tri_hot_123,
+        NULL, NULL, NULL, NULL,
+        tri_hot_128, NULL, tri_hot_130, NULL,
+        tri_hot_132, NULL, tri_hot_134, NULL,
+        tri_hot_136, NULL, tri_hot_138, NULL,
+        NULL, NULL, NULL, NULL,
+        tri_hot_144, NULL, tri_hot_146, NULL,
+        tri_hot_148, NULL, tri_hot_150, NULL,
+        tri_hot_152, NULL, tri_hot_154, NULL,
+        NULL, NULL, NULL, NULL,
+        tri_hot_160, NULL, tri_hot_162, NULL,
+        tri_hot_164, NULL, tri_hot_166, NULL,
+        tri_hot_168, NULL, tri_hot_170, NULL,
+        NULL, NULL, NULL, NULL,
+        tri_hot_176, NULL, tri_hot_178, NULL,
+        tri_hot_180, NULL, tri_hot_182, NULL,
+        tri_hot_184, NULL, tri_hot_186, NULL,
+        NULL, NULL, NULL, NULL,
+        tri_hot_192, NULL, tri_hot_194, NULL,
+        tri_hot_196, NULL, tri_hot_198, NULL,
+        tri_hot_200, NULL, tri_hot_202, NULL,
+        NULL, NULL, NULL, NULL,
+        tri_hot_208, NULL, tri_hot_210, NULL,
+        tri_hot_212, NULL, tri_hot_214, NULL,
+        tri_hot_216, NULL, tri_hot_218, NULL,
+        NULL, NULL, NULL, NULL,
+        tri_hot_224, NULL, tri_hot_226, NULL,
+        tri_hot_228, NULL, tri_hot_230, NULL,
+        tri_hot_232, NULL, tri_hot_234, NULL,
+        NULL, NULL, NULL, NULL,
+        tri_hot_240, NULL, tri_hot_242, NULL,
+        tri_hot_244, NULL, tri_hot_246, NULL,
+        tri_hot_248, NULL, tri_hot_250, NULL,
         NULL, NULL, NULL, NULL,
     };
     if (hot_state(x)) {
