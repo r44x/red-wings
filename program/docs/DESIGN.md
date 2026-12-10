@@ -52,7 +52,7 @@ The current phase and each phase's exit criteria (from `PCUP/CLAUDE.md`, "Phases
 - [x] 6 Video, sound, input (done 2026-12-09, the user's sign-off)
 - [x] 7 Launcher and overlay (done 2026-12-09, the user's sign-off): the template's launcher and overlay, the provider and the game window (2026-12-06); `recomplauncher.json` (2026-12-06, "RecompLauncher" below: setup step, `--cli prepare --setup`, `--play` without an ID playing the version set up, settings from `overlay.json`, saves, folders, exit codes); the PSP's message dialogs as pages in the window (2026-12-07). Not yet tried in RecompLauncher itself, nor the game window with a controller
 - [x] 8 Full deep-test baseline accepted (signed off by the user 2026-12-09)
-- [x] 9 Release (gate): signed off by the user 2026-12-09; the game runs, and 0.1.0 is published after the user's own tests
+- [x] 9 Release (gate): signed off by the user 2026-12-09; the game runs, and 0.1.0 is published after the user's own tests (a pre-release from 9e079c7 on 2026-12-09; on 2026-12-10 the user asked for everything since in 0.1.0 and promoted it to a full release: the tag moved to b1c6d22 and the downloads rebuilt, the Windows zips with every bundled font's licence)
 
 ## Supported versions
 
