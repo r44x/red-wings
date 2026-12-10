@@ -1062,8 +1062,13 @@ PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, f
 write:
     {
         uint32_t pix = to_fmt(out, fbfmt);
-        if (x->own && py < x->ownh && px < x->ownw && (fbbpp == 4 ? rd_u32(fp) != pix : rd_u16(fp) != (pix & 0xFFFFu)))
-            x->own[(size_t)py * (size_t)x->ownw + (size_t)px] = 0;   /* the text there is drawn over */
+        /* the text there is drawn over: by anything that really draws (cleared, not blended, or any
+           alpha), or changes the pixel. A fully transparent texel blended in (a cursor's corners)
+           leaves it, but a background redrawn under the text each frame takes it back even where
+           the value comes out the same, or the 2x text's faint edges would pile up frame on frame */
+        if (x->own && py < x->ownh && px < x->ownw &&
+            (clear || !x->blend || col[3] != 0 || (fbbpp == 4 ? rd_u32(fp) != pix : rd_u16(fp) != (pix & 0xFFFFu))))
+            x->own[(size_t)py * (size_t)x->ownw + (size_t)px] = 0;
         fp[0] = (uint8_t)pix;
         fp[1] = (uint8_t)(pix >> 8);
         if (fbbpp == 4) { fp[2] = (uint8_t)(pix >> 16); fp[3] = (uint8_t)(pix >> 24); }
@@ -3211,6 +3216,31 @@ static void prim_box(const ctx *x, const vtx *a, const vtx *b, const vtx *c, int
     }
 }
 
+/* Whether a sprite or triangle maps its texture one texel to a pixel, unturned (the game's text
+   almost always). Its 2x pass then samples nearest: the game draws its labels with bilinear
+   filtering a fraction of a pixel off the grid, which takes a sliver of the next cell's first
+   column (the "P" of "PM" beside "MP", the "N" of "Niv" beside "Lv"): invisible at 1x, a faint line
+   along the label at 2x. */
+static bool one_to_one(int kind, const vtx *a, const vtx *b, const vtx *c)
+{
+    float dudx, dudy, dvdx, dvdy;
+    if (kind == J_SPRITE) {
+        dudx = (b->u - a->u) / (b->x - a->x);
+        dvdy = (b->v - a->v) / (b->y - a->y);
+        dudy = dvdx = 0.0f;
+    } else if (kind == J_TRI) {
+        float det = (b->x - a->x) * (c->y - a->y) - (c->x - a->x) * (b->y - a->y);
+        if (det > -1e-6f && det < 1e-6f) return false;
+        dudx = ((b->u - a->u) * (c->y - a->y) - (c->u - a->u) * (b->y - a->y)) / det;
+        dudy = ((c->u - a->u) * (b->x - a->x) - (b->u - a->u) * (c->x - a->x)) / det;
+        dvdx = ((b->v - a->v) * (c->y - a->y) - (c->v - a->v) * (b->y - a->y)) / det;
+        dvdy = ((c->v - a->v) * (b->x - a->x) - (b->v - a->v) * (c->x - a->x)) / det;
+    } else {
+        return false;
+    }
+    return fabsf(fabsf(dudx) - 1.0f) < 0.01f && fabsf(fabsf(dvdy) - 1.0f) < 0.01f && fabsf(dudy) < 0.01f && fabsf(dvdx) < 0.01f;
+}
+
 /* At 1x, and text in its 2x layer too: drawn here at once, over the layer's pixels brought up to
    date from VRAM, which it then owns. (Anything else takes back the pixels it changes as it draws
    them: ctx.own.) */
@@ -3226,7 +3256,15 @@ static void emit(emitter *e, int kind, const vtx *a, const vtx *b, const vtx *c)
             up(e->h, a, &A);
             if (b) up(e->h, b, &B);
             if (c) up(e->h, c, &C);
-            draw_now(e->h, kind, &A, b ? &B : NULL, c ? &C : NULL);
+            if (e->h->linear && one_to_one(kind, a, b, c)) {
+                ctx nn = *e->h;   /* see one_to_one */
+                nn.linear = false;
+                nn.npix = 0;
+                draw_now(&nn, kind, &A, b ? &B : NULL, c ? &C : NULL);
+                e->h->npix += nn.npix;
+            } else {
+                draw_now(e->h, kind, &A, b ? &B : NULL, c ? &C : NULL);
+            }
             hd_mark(e->lay, x0, y0, x1, y1, 1);
         }
     }
