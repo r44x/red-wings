@@ -841,7 +841,10 @@ static int cmd_boot(int argc, char **argv)
     p->draw_from = draw_from;
     {
         const char *slow = getenv("RW_SLOW_MS");   /* log vblanks that took the host longer (psp.c, slow_vblank) */
-        if (slow) p->slow_ns = strtoull(slow, NULL, 0) * 1000000u;
+        if (slow) {
+            uint64_t slow_ms = strtoull(slow, NULL, 0);   /* 0: one vblank, as in the game window */
+            p->slow_ns = slow_ms ? slow_ms * 1000000u : PSP_VBLANK_NS;
+        }
     }
     if (ver) psp_set_region(p, ver->id);
     if (trace) log_set_level(LOG_DEBUG);   /* the system calls and what they did (file names...) */

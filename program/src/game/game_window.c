@@ -278,9 +278,13 @@ int game_window_run(const game_args *a)
     configure_input();
     psp_set_game_font(G.p, G.game_font ? game_font() : NULL);
     G.p->msg_window = true;   /* the PSP's messages wait for the player (message_page) */
-    /* the log names each vblank whose work (the game, drawing, showing the frame) took longer than a
-       vblank, so missed 60 fps, and why; RW_SLOW_MS sets another limit */
-    G.p->slow_ns = env_u64("RW_SLOW_MS", 0) ? env_u64("RW_SLOW_MS", 0) * 1000000u : PSP_VBLANK_NS;
+    /* a development switch only, never on for players: RW_SLOW_MS logs each vblank whose work (the
+       game, drawing, showing the frame) took longer than that many ms, 0 meaning one vblank (every
+       frame that missed 60 fps), and why; without it nothing is timed or logged */
+    if (getenv("RW_SLOW_MS")) {
+        uint64_t ms = env_u64("RW_SLOW_MS", 0);
+        G.p->slow_ns = ms ? ms * 1000000u : PSP_VBLANK_NS;
+    }
     LOGI(SUB_LAUNCHER, "playing %s, sharp text %s", a->title_id, G.game_font ? "on" : "off");
 
     next = SDL_GetTicksNS();
@@ -342,12 +346,14 @@ int game_window_run(const game_args *a)
                 break;
             }
         }
-        {
+        if (G.p->slow_ns) {
             uint64_t t1 = SDL_GetTicksNS(), shown;
             ovh_present(frame(), G.fw, G.fh, false);
             shown = SDL_GetTicksNS() - t1;
             G.p->prof_show_ns += shown;
             if (!open && turn_ns + shown > PSP_VBLANK_NS) over++;   /* a frame that missed 60 fps */
+        } else {
+            ovh_present(frame(), G.fw, G.fh, false);
         }
         /* the game's frame rate in the title, once a second: the frames it showed
            (sceDisplaySetFrameBuf), not the window's */
@@ -385,7 +391,7 @@ int game_window_run(const game_args *a)
             now = SDL_GetTicksNS();
             if (now < next) {
                 SDL_DelayPrecise(next - now);
-                G.p->prof_wait_ns += SDL_GetTicksNS() - now;   /* not work: left out of the slow-vblank log */
+                if (G.p->slow_ns) G.p->prof_wait_ns += SDL_GetTicksNS() - now;   /* not work: left out of the slow-vblank log */
             } else if (now - next > 50000000u) {
                 next = now;   /* far behind: carry on from here rather than rushing to catch up */
                 late++;
@@ -393,7 +399,7 @@ int game_window_run(const game_args *a)
         }
     }
 
-    if (turns)
+    if (turns && G.p->slow_ns)
         LOGI(SUB_LAUNCHER, "%llu vblanks: %.2f ms of work a vblank on average, %.2f ms at worst (a vblank is 16.68 ms); "
              "%llu over a vblank with the frame shown (missed 60 fps); %llu times far behind",
              (unsigned long long)turns, (double)work_ns / (double)turns / 1e6, (double)worst_ns / 1e6,
