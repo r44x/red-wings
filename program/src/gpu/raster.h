@@ -10,6 +10,23 @@
 
 typedef struct psp psp;
 typedef struct raster_mt raster_mt;
+typedef struct raster_fonts raster_fonts;
+
+/* A font to draw the game's letters with at 2x (gpu/raster.c, "game font"), handed in by the game
+   window and the command line (game/game_font.c): the ink box of a code point in ems (y up; false
+   when the font lacks it), and its outline at px pixels to the em, xs times as wide, its origin at
+   (ox, oy) in a w x h coverage mask (y down), raised to the max of what is there. words: the text
+   of a picture of words the game draws (a label such as "HP"), known by a hash of its pixels
+   (raster_words_hash): its words side by side, split by '|' ("HP|PV"), or NULL. */
+typedef struct {
+    void *user;
+    bool (*box)(void *user, uint32_t cp, float *x0, float *y0, float *x1, float *y1);
+    void (*paint)(void *user, uint32_t cp, float px, float xs, float ox, float oy, uint8_t *mask, int w, int h);
+    const char *(*words)(void *user, uint64_t hash);
+} raster_font;
+
+/* FNV-1a over a 4-bit picture's w x h pixels (as stored, swizzled), w and h. */
+uint64_t raster_words_hash(const uint8_t *px, int w, int h);
 
 /* Most threads that draw a display list's primitives (see raster_flush). */
 #define RASTER_THREADS 16
@@ -49,6 +66,9 @@ typedef struct {
     raster_hd hd[RASTER_HD_SURFS];
     uint64_t hd_tick;
     raster_mt *mt;                   /* queued primitives and the threads drawing them */
+    const raster_font *font;         /* above 1x: the game's font sheets drawn again with this font (NULL: not) */
+    raster_fonts *fonts;
+    uint64_t lists;                  /* display lists done (raster_lists_done) */
     int threads;                     /* drawing threads: 0 picks (RW_RASTER_THREADS or the CPUs); set before drawing */
 } raster;
 

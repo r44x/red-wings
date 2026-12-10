@@ -11,6 +11,7 @@
    600) and quits; RW_GAME_QUIT_AT=<vblank> quits there (timing runs, the log says how long a vblank
    took). */
 #include "game/game_window.h"
+#include "game/game_font.h"
 
 #include "core/fs.h"
 #include "core/log.h"
@@ -48,6 +49,7 @@ typedef struct {
     psp *p;
     int scale;                 /* the internal resolution asked for (applied between vblanks) */
     bool smooth;
+    bool game_font;            /* at 2x, the text drawn with the new font (video_game_font) */
     uint8_t *frame;            /* 960 x 544 RGBA at most */
     int fw, fh;
 } game;
@@ -80,6 +82,7 @@ static void apply(void *user, const char *key, const char *value)
     (void)user;
     if (strcmp(key, "video_render_scale") == 0) G.scale = strcmp(value, "2") == 0 ? 2 : 1;
     else if (strcmp(key, "video_smooth") == 0) G.smooth = strcmp(value, "0") != 0;
+    else if (strcmp(key, "video_game_font") == 0) G.game_font = strcmp(value, "0") != 0;
 }
 
 static uint8_t *read_all(const char *path, size_t *n)
@@ -276,6 +279,7 @@ int game_window_run(const game_args *a)
     win_set_event_hook(ovh_event);
     G.scale = strcmp(setting("video_render_scale"), "2") == 0 ? 2 : 1;
     G.smooth = strcmp(setting("video_smooth"), "0") != 0;
+    G.game_font = strcmp(setting("video_game_font"), "0") != 0;
     configure_input();
     psp_set_render_scale(G.p, G.scale);
     G.p->msg_window = true;   /* the PSP's messages wait for the player (message_page) */
@@ -317,6 +321,7 @@ int game_window_run(const game_args *a)
                 G.p->ly = (uint8_t)(y < 1 ? 1 : y);
             }
             if (psp_render_scale(G.p) != G.scale) psp_set_render_scale(G.p, G.scale);
+            psp_set_game_font(G.p, G.game_font ? game_font() : NULL);
             {
                 int n = G.p->vblanks < G.p->savedata_until ? FAST_SAVEDATA : 1;
                 for (int k = 0; k < n; k++) {

@@ -7,7 +7,7 @@ Play *Final Fantasy IV: The Complete Collection* natively on Windows and Linux. 
 ## Features
 
 - The collection as it shipped on the PSP, with its music, sound and movies
-- A window of any size, or full screen, with the PSP's picture drawn at its own 480 × 272 or at twice that for a sharper picture
+- A window of any size, or full screen, with the PSP's picture drawn at its own 480 × 272 or at twice that for a sharper picture; at twice the size, the game's text (English, French and Japanese) is drawn again from a crisp font ("Sharp text", on by default)
 - Keyboard and gamepads (Xbox, PlayStation, Switch Pro, Steam Deck and others), with rebinding
 - An in-game menu (**F1**) for video, audio, controls and saves
 - Saves work as on the PSP, kept in a folder you can back up

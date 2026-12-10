@@ -16,6 +16,7 @@
 #include "machine/hle.h"
 
 #include <math.h>
+#include <stdio.h>
 #if defined(_M_X64) || defined(__SSE2__)
 #include <emmintrin.h>   /* SSE2, in every x86-64 processor */
 #define RW_SSE2 1
@@ -68,11 +69,13 @@ static void hd_free(raster *r)
 }
 
 static void mt_free(raster *r);
+static void fonts_free(raster *r);
 
 void raster_free(raster *r)
 {
     hd_free(r);
     mt_free(r);
+    fonts_free(r);
 }
 
 void raster_set_scale(raster *r, int scale)
@@ -186,6 +189,7 @@ static uint64_t hd_hash(raster *r, const raster_hd *h)
 void raster_lists_done(raster *r)
 {
     raster_flush(r);
+    r->lists++;
     for (int i = 0; i < RASTER_HD_SURFS; i++) {
         raster_hd *h = &r->hd[i];
         if (!h->px || !h->drawn) continue;
@@ -631,6 +635,7 @@ typedef struct {
     int lopv;
     bool flat;
     int s;                            /* 1 for VRAM, the scale for a shadow */
+    float tuv;                        /* texture coordinates times this in a shadow (2: a font sheet's copy) */
     const uint32_t *pal;              /* the palette as 4- and 8-bit indices see it */
     const uint8_t *clut;              /* the loaded CLUT (16- and 32-bit indices) */
     int snap;                         /* queued: which palette copy (-1: none) */
@@ -1848,6 +1853,7 @@ static bool setup(raster *r, ctx *x, const vfmt *f)
     memset(x, 0, sizeof *x);
     x->r = r;
     x->s = 1;
+    x->tuv = 1.0f;
     x->pal = r->pal;
     x->clut = r->clut;
     x->snap = -1;
@@ -1954,6 +1960,495 @@ static bool setup(raster *r, ctx *x, const vfmt *f)
     return true;
 }
 
+/* ---- the game font (the video_game_font option) ----
+   The game draws its text from fixed font sheets: an archive it unpacks at start-up (USA: to
+   0x09E48B00) of 0x40-byte entries (+4 the TIM2 file's address, +0x10 its name) and seven TIM2
+   pictures, "font_iwa<size>_<page>_anchi.tm2" for sizes 12, 14 and 16: 4-bit, swizzled, 512 wide,
+   a white palette whose alpha is coverage. A letter is the cell of its glyph number on a size x size
+   grid, row by row, carrying on over the size's pages; the character of glyph n is the n-th of a
+   UTF-8 string in the game's program ("0123456789abc...", USA 0x08A6CB30). Above 1x, a primitive
+   textured with a sheet reads a copy twice the size instead, each cell's letter drawn again with
+   r->font: as high as the game's (its "H", "あ", "ア" or "田"), centred on the game's own ink in the
+   cell (narrowed if wider), in the sheet's own palette indices. Spacing, line breaks and the
+   shadows the game adds stay the game's. Cells the font has no letter for, and empty ones, keep
+   the game's pixels doubled. A few labels ("HP", "Lv") are small pictures of whole words instead:
+   r->font->words knows them by their pixels, and they're drawn again the same way, white with the
+   game's dark outline. DESIGN.md, "Text at 2x drawn from a new font". */
+#define FONT_SHEETS 16
+#define FONT_WORDS 8
+#define FONT_MAX_CHARS 4096
+
+typedef struct {
+    uint32_t addr;        /* the sheet's pixels (0: a free slot) */
+    int w, h;             /* 512 x 512 or 512 x 256 */
+    int cell, first;      /* grid size; the glyph number of its first cell (-1: not a font sheet) */
+    uint32_t pal[16];     /* the palette it was built with */
+    uint8_t *src;         /* the sheet as built from (swizzled), to see it change */
+    uint8_t *out;         /* the copy: 4-bit, (2w x 2h), in rows */
+    uint64_t checked;     /* r->lists when last compared */
+    const char *words;    /* a picture of words: their text ("HP|PV") */
+} font_sheet;
+
+/* How the font sits for one kind of letter: pixels to the em and the baseline in the cell, both
+   at 2x, from the game's own reference letter and the font's. */
+typedef struct { float px, base; bool ok; } font_fit;
+
+struct raster_fonts {
+    font_sheet sheet[FONT_SHEETS];
+    font_sheet word[FONT_WORDS];
+    int next_word, next_not;
+    struct { uint32_t addr; int w, h; uint64_t list; } not_words[32];   /* seen in this list, not words */
+    font_fit fit[4][33];               /* by script (FONT_LATIN...) and cell size, from the sheet holding the reference letter */
+    int next;
+    bool table_tried;
+    int nchars;
+    uint32_t chars[FONT_MAX_CHARS];   /* glyph number -> code point */
+};
+
+static void fonts_free(raster *r)
+{
+    if (!r->fonts) return;
+    for (int i = 0; i < FONT_SHEETS; i++) {
+        free(r->fonts->sheet[i].src);
+        free(r->fonts->sheet[i].out);
+    }
+    for (int i = 0; i < FONT_WORDS; i++) {
+        free(r->fonts->word[i].src);
+        free(r->fonts->word[i].out);
+    }
+    free(r->fonts);
+    r->fonts = NULL;
+}
+
+/* The game's character table, found by its start in the program's memory. */
+static void fonts_table(raster *r, raster_fonts *f)
+{
+    static const char start[] = "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ,.!?\xC2\xA1\xC2\xBF";
+    const uint32_t lo = 0x08800000u, n = 0x00800000u;
+    const uint8_t *m = psp_ptr(r->p, lo, n), *s = NULL;
+    size_t k = sizeof start - 1;
+    uint32_t at;
+    f->table_tried = true;
+    if (!m) return;
+    for (uint32_t i = 0; i + k < n; i++)
+        if (m[i] == '0' && memcmp(m + i, start, k) == 0) { s = m + i; break; }
+    if (!s) { LOGW(SUB_GPU, "game font: the game's character table wasn't found"); return; }
+    at = lo + (uint32_t)(s - m);
+    while (*s && f->nchars < FONT_MAX_CHARS && s < m + n) {
+        uint32_t c = *s++;
+        int more = c >= 0xF0 ? 3 : c >= 0xE0 ? 2 : c >= 0xC0 ? 1 : 0;
+        c &= more == 3 ? 0x07u : more == 2 ? 0x0Fu : more == 1 ? 0x1Fu : 0x7Fu;
+        while (more-- > 0 && (*s & 0xC0) == 0x80) c = c << 6 | (*s++ & 0x3Fu);
+        f->chars[f->nchars++] = c;
+    }
+    LOGI(SUB_GPU, "game font: %d characters in the game's table at 0x%08X", f->nchars, at);
+}
+
+/* Is the texture at addr one of the font sheets? From its archive entry: the entry whose address
+   is its TIM2 file's (0x40 bytes before the pixels) and whose name is "font_iwa...". */
+static bool font_sheet_kind(raster *r, uint32_t addr, int *cell, int *page)
+{
+    const uint8_t *tim = psp_ptr(r->p, addr - 0x40u, 4), *m;
+    uint32_t back = 0x00100000u, lo;
+    if (!tim || memcmp(tim, "TIM2", 4) != 0) return false;
+    lo = addr - 0x40u - back;
+    m = psp_ptr(r->p, lo, back);
+    if (!m) return false;
+    for (uint32_t i = back - 0x40u; i + 0x40u <= back; i -= 4) {
+        if (rd_u32(m + i) == addr - 0x40u && i >= 4 && memcmp(m + i + 0x0C, "font_iwa", 8) == 0) {
+            const char *nm = (const char *)m + i + 0x14;
+            int sz = 0, pg = 0;
+            while (*nm >= '0' && *nm <= '9') sz = sz * 10 + (*nm++ - '0');
+            if (*nm++ != '_') return false;
+            while (*nm >= '0' && *nm <= '9') pg = pg * 10 + (*nm++ - '0');
+            if (sz < 8 || sz > 32 || pg < 1) return false;
+            *cell = sz;
+            *page = pg;
+            return true;
+        }
+        if (i < 4) break;
+    }
+    return false;
+}
+
+/* The ink of cell (cx, cy) of a w-wide coverage picture: its box (false when empty). */
+static bool font_ink(const uint8_t *cov, int w, int x0, int y0, int n, int *ix0, int *iy0, int *ix1, int *iy1)
+{
+    int a = n, b = n, c = -1, d = -1;
+    for (int y = 0; y < n; y++)
+        for (int x = 0; x < n; x++)
+            if (cov[(size_t)(y0 + y) * (size_t)w + (size_t)(x0 + x)] >= 96) {
+                if (x < a) a = x;
+                if (y < b) b = y;
+                if (x > c) c = x;
+                if (y > d) d = y;
+            }
+    if (c < 0) return false;
+    *ix0 = a; *iy0 = b; *ix1 = c + 1; *iy1 = d + 1;
+    return true;
+}
+
+/* The size of the font's ref letter against the game's in sheet s. */
+static font_fit font_fit_from(raster *r, const raster_fonts *f, const font_sheet *s, const uint8_t *cov, uint32_t ref)
+{
+    font_fit fit = {0, 0, false};
+    int per = s->w / s->cell, rows = s->h / s->cell;
+    float fx0, fy0, fx1, fy1;
+    if (!r->font->box(r->font->user, ref, &fx0, &fy0, &fx1, &fy1) || fy1 <= fy0) return fit;
+    for (int g = 0; g < per * rows; g++) {
+        int n = s->first + g, ix0, iy0, ix1, iy1;
+        if (n >= f->nchars || f->chars[n] != ref) continue;
+        if (!font_ink(cov, s->w, (g % per) * s->cell, (g / per) * s->cell, s->cell, &ix0, &iy0, &ix1, &iy1)) return fit;
+        fit.px = 2.0f * (float)(iy1 - iy0) / (fy1 - fy0);
+        fit.base = 2.0f * (float)iy1 + fy0 * fit.px;
+        fit.ok = true;
+        return fit;
+    }
+    return fit;
+}
+
+enum { FONT_LATIN, FONT_HIRAGANA, FONT_KATAKANA, FONT_CJK };
+
+/* Each script is sized from one reference letter, so its letters keep the font's own proportions
+   to each other (small kana stay small) at the game's size for that script. */
+static int font_script(uint32_t cp)
+{
+    if (cp >= 0x3040u && cp <= 0x309Fu) return FONT_HIRAGANA;
+    if (cp >= 0x30A0u && cp <= 0x30FFu) return FONT_KATAKANA;
+    return cp >= 0x2E80u ? FONT_CJK : FONT_LATIN;
+}
+
+/* Draws the copy of sheet s from its pixels px (swizzled) and palette; false when the sizes aren't
+   known yet (a later page seen before the one holding "H"). */
+static bool font_build(raster *r, raster_fonts *f, font_sheet *s, const uint8_t *px)
+{
+    int w = s->w, h = s->h, per = w / s->cell, rows = h / s->cell, n2 = 2 * s->cell, ow = 2 * w, drawn = 0, kept = 0;
+    char lacks[160];
+    size_t nl = 0;
+    uint8_t *cov = malloc((size_t)w * (size_t)h), *mask = malloc((size_t)n2 * (size_t)n2), to_index[256];
+    font_fit fits[4];
+    static const uint32_t refs[4] = {'H', 0x3042, 0x30A2, 0x7530};   /* H あ ア 田 */
+    if (!cov || !mask) { free(cov); free(mask); return false; }
+    /* coverage in rows (PSP swizzle: 16-byte x 8-row blocks) */
+    for (int blk = 0; blk < w * h / 2 / 128; blk++) {
+        const uint8_t *b = px + (size_t)blk * 128;
+        int bx = (blk % (w / 32)) * 32, by = (blk / (w / 32)) * 8;
+        for (int y = 0; y < 8; y++)
+            for (int i = 0; i < 16; i++) {
+                uint8_t v = b[y * 16 + i];
+                cov[(size_t)(by + y) * (size_t)w + (size_t)(bx + 2 * i)] = (uint8_t)(s->pal[v & 15] >> 24);
+                cov[(size_t)(by + y) * (size_t)w + (size_t)(bx + 2 * i + 1)] = (uint8_t)(s->pal[v >> 4] >> 24);
+            }
+    }
+    for (int a = 0; a < 256; a++) {
+        int best = 0, bd = 1 << 30;
+        for (int i = 0; i < 16; i++) {
+            int d = (int)(s->pal[i] >> 24) - a;
+            if (d < 0) d = -d;
+            if (d < bd) { bd = d; best = i; }
+        }
+        to_index[a] = (uint8_t)best;
+    }
+    /* the game's pixels doubled, then each letter the font has drawn over its cell */
+    for (int y = 0; y < 2 * h; y++)
+        for (int x = 0; x < ow; x += 2) {
+            uint8_t v = to_index[cov[(size_t)(y / 2) * (size_t)w + (size_t)(x / 2)]];
+            s->out[(size_t)y * (size_t)(ow / 2) + (size_t)(x / 2)] = (uint8_t)(v | v << 4);
+        }
+    /* the sizes, from whichever page of this size holds the reference letters */
+    for (int k = 0; k < 4; k++) {
+        fits[k] = font_fit_from(r, f, s, cov, refs[k]);
+        if (fits[k].ok) f->fit[k][s->cell] = fits[k];
+        else fits[k] = f->fit[k][s->cell];
+    }
+    if (!fits[FONT_CJK].ok) fits[FONT_CJK] = fits[FONT_LATIN];
+    if (!fits[FONT_LATIN].ok) fits[FONT_LATIN] = fits[FONT_CJK];
+    if (!fits[FONT_HIRAGANA].ok) fits[FONT_HIRAGANA] = fits[FONT_CJK];
+    if (!fits[FONT_KATAKANA].ok) fits[FONT_KATAKANA] = fits[FONT_HIRAGANA];
+    if (!fits[FONT_LATIN].ok) { free(cov); free(mask); return false; }
+    for (int g = 0; g < per * rows; g++) {
+        int num = s->first + g, cx = (g % per) * s->cell, cy = (g / per) * s->cell, ix0, iy0, ix1, iy1;
+        uint32_t cp;
+        float fx0, fy0, fx1, fy1, xs = 1.0f, inkw, want, ox, em, base;
+        bool wide;
+        const font_fit *fit;
+        if (num >= f->nchars) break;
+        cp = f->chars[num];
+        if (cp <= 0x20u || cp == 0x3000u || !font_ink(cov, w, cx, cy, s->cell, &ix0, &iy0, &ix1, &iy1)) continue;
+        if (!r->font->box(r->font->user, cp, &fx0, &fy0, &fx1, &fy1)) {
+            kept++;
+            if (nl + 8 < sizeof lacks) nl += (size_t)snprintf(lacks + nl, sizeof lacks - nl, " U+%04X", cp);
+            continue;
+        }
+        drawn++;
+        fit = &fits[font_script(cp)];
+        if (!fit->ok) continue;
+        em = fit->px;
+        base = fit->base;
+        wide = cp >= 0xFF01u && cp <= 0xFF5Eu;
+        /* full-width letters and digits (the menus' numbers), and any other letter clearly taller
+           or shorter than the game's: as high as the game's, on the same bottom edge. Kana and kanji
+           keep the font's proportions (a bitmap font fills the cell with エ as with 田). */
+        if (fy1 > fy0) {
+            float ratio = 2.0f * (float)(iy1 - iy0) / ((fy1 - fy0) * em);
+            bool ja = fit != &fits[FONT_LATIN] && fit != &fits[FONT_CJK];
+            ja = ja || (cp >= 0x4E00u && cp <= 0x9FFFu);
+            if (wide || (!ja && (ratio > 1.35f || ratio < 0.75f))) {
+                em *= ratio;
+                base = 2.0f * (float)iy1 + fy0 * em;
+            }
+        }
+        inkw = (fx1 - fx0) * em;
+        want = 2.0f * (float)(ix1 - ix0) + (wide ? 0.0f : 2.0f);   /* the game's ink (a pixel of slack each side at 1x) */
+        if (inkw > 0 && (inkw > want || wide)) xs = want / inkw;
+        if (xs > 1.6f) xs = 1.6f;
+        ox = (float)(ix0 + ix1) - (fx0 + fx1) * 0.5f * em * xs;
+        memset(mask, 0, (size_t)n2 * (size_t)n2);
+        r->font->paint(r->font->user, cp, em, xs, ox, base, mask, n2, n2);
+        for (int y = 0; y < n2; y++) {
+            uint8_t *row = s->out + (size_t)(2 * cy + y) * (size_t)(ow / 2);
+            for (int x = 0; x < n2; x++) {
+                int ox2 = 2 * cx + x;
+                uint8_t v = to_index[mask[y * n2 + x]];
+                row[ox2 / 2] = (uint8_t)((ox2 & 1) ? (row[ox2 / 2] & 0x0F) | v << 4 : (row[ox2 / 2] & 0xF0) | v);
+            }
+        }
+    }
+    lacks[nl] = 0;
+    LOGI(SUB_GPU, "game font: sheet at 0x%08X: %d letters drawn with the font, %d kept as the game's (the font lacks them:%s)",
+         s->addr, drawn, kept, kept ? lacks : " none");
+    free(cov);
+    free(mask);
+    return true;
+}
+
+uint64_t raster_words_hash(const uint8_t *px, int w, int h)
+{
+    uint64_t v = 0xCBF29CE484222325ull;
+    size_t n = (size_t)w * (size_t)h / 2;
+    for (size_t i = 0; i < n; i++) v = (v ^ px[i]) * 0x100000001B3ull;
+    v = (v ^ (uint64_t)w) * 0x100000001B3ull;
+    return (v ^ (uint64_t)h) * 0x100000001B3ull;
+}
+
+/* Draws the copy of the picture of words s from its pixels px (swizzled, 32 or more wide): each
+   word in its own equal column, its letters side by side as high as the game's word (its bright
+   ink: the letters without their outline) and as wide, then a dark outline as thick as the
+   game's (a pixel at 1x), each pixel the nearest of the picture's own colours. A word the font
+   lacks a letter of keeps the game's pixels doubled. */
+static void words_build(raster *r, font_sheet *s, const uint8_t *px)
+{
+    int w = s->w, h = s->h, ow = 2 * w, oh = 2 * h, ncol = 1, col = 0;
+    uint8_t *lit = malloc((size_t)w * (size_t)h), *fill = malloc((size_t)ow * (size_t)oh), *edge = malloc((size_t)ow * (size_t)oh);
+    const char *t;
+    if (!lit || !fill || !edge) { free(lit); free(fill); free(edge); return; }
+    for (t = s->words; *t; t++) ncol += *t == '|';
+    /* the letters' own ink: bright and opaque */
+    for (int blk = 0; blk < w * h / 2 / 128; blk++) {
+        const uint8_t *b = px + (size_t)blk * 128;
+        int bx = (blk % (w / 32)) * 32, by = (blk / (w / 32)) * 8;
+        for (int y = 0; y < 8; y++)
+            for (int i = 0; i < 32; i++) {
+                uint32_t c = s->pal[(b[y * 16 + i / 2] >> (4 * (i & 1))) & 15];
+                lit[(size_t)(by + y) * (size_t)w + (size_t)(bx + i)] = (c & 0xFFu) >= 0x80u ? (uint8_t)(c >> 24) : 0;
+            }
+    }
+    /* the game's pixels doubled */
+    for (int y = 0; y < oh; y++)
+        for (int x = 0; x < ow; x += 2) {
+            int sx = x / 2, sy = y / 2, i = sy * w + sx;
+            uint8_t v = (uint8_t)((px[((sy / 8) * (w / 32) + sx / 32) * 128 + (sy % 8) * 16 + (sx % 32) / 2] >> (4 * (i & 1))) & 15);
+            s->out[(size_t)y * (size_t)w + (size_t)sx] = (uint8_t)(v | v << 4);
+        }
+    for (t = s->words; col < ncol; col++) {
+        const char *end = t;
+        int cw = w / ncol, x0 = col * cw, a = cw, b = h, c = -1, d = -1, n = 0;
+        float lo = 1e9f, hi = -1e9f, inkw = 0, em, xs, pen, gap = 0.08f;
+        uint32_t cps[16];
+        bool ok = true;
+        while (*end && *end != '|') end++;
+        for (const char *q = t; q < end && n < 16; q++) cps[n++] = (uint8_t)*q;
+        t = *end ? end + 1 : end;
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < cw; x++)
+                if (lit[y * w + x0 + x] >= 96) {
+                    if (x < a) a = x;
+                    if (y < b) b = y;
+                    if (x > c) c = x;
+                    if (y > d) d = y;
+                }
+        if (c < 0 || n == 0) continue;
+        for (int k = 0; k < n; k++) {
+            float fx0, fy0, fx1, fy1;
+            if (!r->font->box(r->font->user, cps[k], &fx0, &fy0, &fx1, &fy1)) { ok = false; break; }
+            if (fy0 < lo) lo = fy0;
+            if (fy1 > hi) hi = fy1;
+            inkw += fx1 - fx0 + (k ? gap : 0.0f);
+        }
+        if (!ok || hi <= lo || inkw <= 0) continue;
+        em = 2.0f * (float)(d + 1 - b) / (hi - lo);
+        xs = 2.0f * (float)(c + 1 - a) / (inkw * em);
+        if (xs > 1.6f) xs = 1.6f;
+        pen = 2.0f * (float)(x0 + a) + (2.0f * (float)(c + 1 - a) - inkw * em * xs) * 0.5f;
+        memset(fill, 0, (size_t)ow * (size_t)oh);
+        for (int k = 0; k < n; k++) {
+            float fx0, fy0, fx1, fy1;
+            r->font->box(r->font->user, cps[k], &fx0, &fy0, &fx1, &fy1);
+            r->font->paint(r->font->user, cps[k], em, xs, pen - fx0 * em * xs, 2.0f * (float)(d + 1) + lo * em, fill, ow, oh);
+            pen += (fx1 - fx0 + gap) * em * xs;
+        }
+        /* the outline: the letters grown by 2 pixels (1 at 1x) */
+        for (int y = 0; y < oh; y++)
+            for (int x = 2 * x0; x < 2 * (x0 + cw); x++) {
+                int m = 0;
+                for (int dy = -2; dy <= 2; dy++)
+                    for (int dx = -2; dx <= 2; dx++) {
+                        int yy = y + dy, xx = x + dx;
+                        if (dx * dx + dy * dy > 5 || yy < 0 || yy >= oh || xx < 2 * x0 || xx >= 2 * (x0 + cw)) continue;
+                        if (fill[yy * ow + xx] > m) m = fill[yy * ow + xx];
+                    }
+                edge[y * ow + x] = (uint8_t)m;
+            }
+        for (int y = 0; y < oh; y++)
+            for (int x = 2 * x0; x < 2 * (x0 + cw); x++) {
+                int f = fill[y * ow + x], e = edge[y * ow + x], al = f > e ? f : e, lum = al ? 255 * f / al : 0, best = 0, bd = 1 << 30;
+                uint8_t *o = &s->out[(size_t)y * (size_t)w + (size_t)(x / 2)];
+                for (int i = 0; i < 16; i++) {
+                    int pa = (int)(s->pal[i] >> 24), pl = (int)(s->pal[i] & 0xFF), da = pa - al, dl = (pl - lum) * al / 255;
+                    if (da * da + dl * dl < bd) { bd = da * da + dl * dl; best = i; }
+                }
+                *o = (uint8_t)((x & 1) ? (*o & 0x0F) | best << 4 : (*o & 0xF0) | best);
+            }
+    }
+    free(lit);
+    free(fill);
+    free(edge);
+}
+
+/* The picture of words at addr ready for the 2x pass, or NULL when r->font doesn't know it. */
+static font_sheet *words_get(raster *r, raster_fonts *f, const ctx *x, uint32_t addr)
+{
+    font_sheet *s = NULL;
+    size_t bytes = (size_t)x->tw * (size_t)x->th / 2;
+    const uint8_t *px = psp_ptr(r->p, addr, (uint32_t)bytes);
+    const char *words;
+    if (!px || !r->font->words) return NULL;
+    for (int i = 0; i < FONT_WORDS; i++)
+        if (f->word[i].addr == addr && f->word[i].w == x->tw && f->word[i].h == x->th) { s = &f->word[i]; break; }
+    if (s && s->checked == r->lists + 1 && memcmp(s->pal, x->pal, sizeof s->pal) == 0) return s;
+    if (s && memcmp(s->pal, x->pal, sizeof s->pal) == 0 && memcmp(s->src, px, bytes) == 0) {
+        s->checked = r->lists + 1;
+        return s;
+    }
+    /* small textures are mostly icons: each is looked at once per display list */
+    for (int i = 0; i < 32; i++)
+        if (f->not_words[i].addr == addr && f->not_words[i].w == x->tw && f->not_words[i].h == x->th &&
+            f->not_words[i].list == r->lists + 1) return NULL;
+    words = r->font->words(r->font->user, raster_words_hash(px, x->tw, x->th));
+    if (!words) {
+        if (s) s->addr = 0;
+        f->not_words[f->next_not].addr = addr;
+        f->not_words[f->next_not].w = x->tw;
+        f->not_words[f->next_not].h = x->th;
+        f->not_words[f->next_not].list = r->lists + 1;
+        f->next_not = (f->next_not + 1) % 32;
+        return NULL;
+    }
+    if (!s) {
+        s = &f->word[f->next_word];
+        f->next_word = (f->next_word + 1) % FONT_WORDS;
+        free(s->src);
+        free(s->out);
+        memset(s, 0, sizeof *s);
+        s->src = malloc(bytes);
+        s->out = malloc(bytes * 4);
+        if (!s->src || !s->out) { free(s->src); free(s->out); s->src = s->out = NULL; return NULL; }
+        LOGI(SUB_GPU, "game font: the words \"%s\" at 0x%08X, %dx%d", words, addr, x->tw, x->th);
+    }
+    raster_flush(r);   /* queued primitives may read the old copy */
+    s->addr = addr;
+    s->w = x->tw;
+    s->h = x->th;
+    s->words = words;
+    s->checked = r->lists + 1;
+    memcpy(s->src, px, bytes);
+    memcpy(s->pal, x->pal, sizeof s->pal);
+    words_build(r, s, px);
+    return s;
+}
+
+/* The sheet at addr ready for the 2x pass, or NULL when it isn't a font sheet (or can't be had). */
+static font_sheet *fonts_get(raster *r, const ctx *x, uint32_t addr)
+{
+    raster_fonts *f = r->fonts;
+    font_sheet *s = NULL;
+    const uint8_t *px;
+    size_t bytes;
+    int cell, page;
+    if (!f) {
+        f = r->fonts = calloc(1, sizeof *f);
+        if (!f) return NULL;
+    }
+    if (x->tw <= 128) return words_get(r, f, x, addr);
+    if (!f->table_tried) fonts_table(r, f);
+    if (f->nchars == 0) return NULL;
+    for (int i = 0; i < FONT_SHEETS; i++)
+        if (f->sheet[i].addr == addr && f->sheet[i].w == x->tw && f->sheet[i].h == x->th) { s = &f->sheet[i]; break; }
+    bytes = (size_t)x->tw * (size_t)x->th / 2;
+    px = psp_ptr(r->p, addr, (uint32_t)bytes);
+    if (!px) return NULL;
+    if (s) {
+        if (s->first < 0) return NULL;
+        if (s->checked == r->lists + 1 && memcmp(s->pal, x->pal, sizeof s->pal) == 0) return s;
+        s->checked = r->lists + 1;
+        if (memcmp(s->pal, x->pal, sizeof s->pal) == 0 && memcmp(s->src, px, bytes) == 0) return s;
+    } else {
+        s = &f->sheet[f->next];
+        f->next = (f->next + 1) % FONT_SHEETS;
+        free(s->src);
+        free(s->out);
+        memset(s, 0, sizeof *s);
+        s->addr = addr;
+        s->w = x->tw;
+        s->h = x->th;
+        s->first = -1;
+        s->checked = r->lists + 1;
+        if (!font_sheet_kind(r, addr, &cell, &page)) return NULL;
+        /* every page before this one is a full 512 x 512 sheet */
+        s->cell = cell;
+        s->first = (page - 1) * (512 / cell) * (512 / cell);
+        s->src = malloc(bytes);
+        s->out = malloc(bytes * 4);
+        if (!s->src || !s->out) { s->first = -1; return NULL; }
+        LOGI(SUB_GPU, "game font: sheet at 0x%08X, %dx%d, %d-pixel letters from glyph %d", addr, s->w, s->h, cell, s->first);
+    }
+    raster_flush(r);   /* queued primitives may read the old copy */
+    memcpy(s->src, px, bytes);
+    memcpy(s->pal, x->pal, sizeof s->pal);
+    if (!font_build(r, f, s, px)) {
+        memset(s->pal, 0, sizeof s->pal);   /* tried again with the next display list */
+        return NULL;
+    }
+    return s;
+}
+
+/* The 2x pass of a primitive textured with a font sheet reads the copy drawn with r->font. */
+static void fonts_use(raster *r, const ctx *x, ctx *h)
+{
+    uint32_t addr = (r->reg[0xA0] & 0xFFFFF0u) | (r->reg[0xA8] & 0x0F0000u) << 8;
+    font_sheet *s;
+    if (x->tfmt != 4 || !x->tswz || x->tbw != x->tw) return;
+    if (!(x->tw == 512 && (x->th == 512 || x->th == 256)) && !(x->tw >= 32 && x->tw <= 128 && x->th >= 8 && x->th <= 32)) return;
+    s = fonts_get(r, x, addr);
+    if (!s) return;
+    h->tbase = s->out;
+    h->tw = h->tbw = 2 * s->w;
+    h->th = 2 * s->h;
+    h->tstride = (uint32_t)s->w;   /* 2w texels, 4 bits each */
+    h->tswz = 0;
+    h->tuv = 2.0f;
+}
+
 /* The context drawing the same primitive into the shadows (h), from the 1x one; false at 1x. */
 static bool setup_hd(raster *r, const ctx *x, ctx *h)
 {
@@ -1981,6 +2476,7 @@ static bool setup_hd(raster *r, const ctx *x, ctx *h)
     h->ztest = x->ztest && h->zb;
     h->sx0 = x->sx0 * s; h->sy0 = x->sy0 * s;
     h->sx1 = x->sx1 * s + s - 1; h->sy1 = x->sy1 * s + s - 1;
+    if (r->font && s == 2 && x->tex) fonts_use(r, x, h);
     return true;
 }
 
@@ -1989,6 +2485,10 @@ static void up(const ctx *h, const vtx *a, vtx *o)
     *o = *a;
     o->x *= (float)h->s;
     o->y *= (float)h->s;
+    if (h->tuv != 1.0f) {
+        o->u *= h->tuv;
+        o->v *= h->tuv;
+    }
 }
 
 /* ---- drawing on several threads ----
