@@ -209,7 +209,7 @@ int game_window_run(const game_args *a)
     const char *launcher_cmd[5];
     const char *shot = getenv("RW_GAME_SHOT");
     uint64_t shot_at = env_u64("RW_GAME_SHOT_AT", 600), quit_at = env_u64("RW_GAME_QUIT_AT", 0);
-    uint64_t next, work_ns = 0, worst_ns = 0, turns = 0, late = 0, fps_at = 0, fps_frames = 0;
+    uint64_t next, work_ns = 0, worst_ns = 0, turns = 0, late = 0, over = 0, turn_ns = 0, fps_at = 0, fps_frames = 0;
     int fps_shown = -1;
     bool was_open = false;
     int rc = 0;
@@ -278,7 +278,9 @@ int game_window_run(const game_args *a)
     configure_input();
     psp_set_game_font(G.p, G.game_font ? game_font() : NULL);
     G.p->msg_window = true;   /* the PSP's messages wait for the player (message_page) */
-    G.p->slow_ns = env_u64("RW_SLOW_MS", 25) * 1000000u;   /* the log names each vblank that took longer, and why */
+    /* the log names each vblank whose work (the game, drawing, showing the frame) took longer than a
+       vblank, so missed 60 fps, and why; RW_SLOW_MS sets another limit */
+    G.p->slow_ns = env_u64("RW_SLOW_MS", 0) ? env_u64("RW_SLOW_MS", 0) * 1000000u : PSP_VBLANK_NS;
     LOGI(SUB_LAUNCHER, "playing %s, sharp text %s", a->title_id, G.game_font ? "on" : "off");
 
     next = SDL_GetTicksNS();
@@ -293,9 +295,11 @@ int game_window_run(const game_args *a)
             if (!open) {
                 configure_input();
                 next = SDL_GetTicksNS();
+                G.p->prof_t0 = 0;   /* the time the overlay was open isn't the next vblank's */
             }
             was_open = open;
         }
+        turn_ns = 0;
         if (!open) {
             uint64_t t0 = SDL_GetTicksNS(), dt;
             psp_run why = PSP_RUN_LIMIT;
@@ -329,6 +333,7 @@ int game_window_run(const game_args *a)
             dt = SDL_GetTicksNS() - t0;
             work_ns += dt;
             if (dt > worst_ns) worst_ns = dt;
+            turn_ns = dt;
             turns++;
             if (why != PSP_RUN_LIMIT) {
                 ovh_present(frame(), G.fw, G.fh, false);
@@ -337,7 +342,13 @@ int game_window_run(const game_args *a)
                 break;
             }
         }
-        ovh_present(frame(), G.fw, G.fh, false);
+        {
+            uint64_t t1 = SDL_GetTicksNS(), shown;
+            ovh_present(frame(), G.fw, G.fh, false);
+            shown = SDL_GetTicksNS() - t1;
+            G.p->prof_show_ns += shown;
+            if (!open && turn_ns + shown > PSP_VBLANK_NS) over++;   /* a frame that missed 60 fps */
+        }
         /* the game's frame rate in the title, once a second: the frames it showed
            (sceDisplaySetFrameBuf), not the window's */
         {
@@ -374,6 +385,7 @@ int game_window_run(const game_args *a)
             now = SDL_GetTicksNS();
             if (now < next) {
                 SDL_DelayPrecise(next - now);
+                G.p->prof_wait_ns += SDL_GetTicksNS() - now;   /* not work: left out of the slow-vblank log */
             } else if (now - next > 50000000u) {
                 next = now;   /* far behind: carry on from here rather than rushing to catch up */
                 late++;
@@ -383,9 +395,9 @@ int game_window_run(const game_args *a)
 
     if (turns)
         LOGI(SUB_LAUNCHER, "%llu vblanks: %.2f ms of work a vblank on average, %.2f ms at worst (a vblank is 16.68 ms); "
-             "%llu times far behind",
+             "%llu over a vblank with the frame shown (missed 60 fps); %llu times far behind",
              (unsigned long long)turns, (double)work_ns / (double)turns / 1e6, (double)worst_ns / 1e6,
-             (unsigned long long)late);
+             (unsigned long long)over, (unsigned long long)late);
     if (G.p->cpu->native && rdir[0]) {
         int learned = recomp_save_hints(rdir);
         if (learned) LOGI(SUB_LAUNCHER, "%d new entry points for the next recompile", learned);

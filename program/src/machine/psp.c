@@ -209,23 +209,27 @@ static void run_waiting_callbacks(psp *p)
     }
 }
 
-/* A vblank that took the host longer than slow_ns: where the time went (the rest is the game's code). */
+/* A vblank whose work took the host longer than slow_ns (the game window: one vblank, so every frame
+   that missed 60 fps): where the time went (the rest is the game's code). The window's wait for the
+   next vblank is left out. */
 static void slow_vblank(psp *p)
 {
     uint64_t now = rw_now_ns(), dt = now - p->prof_t0;
+    dt -= p->prof_wait_ns < dt ? p->prof_wait_ns : dt;
     if (p->prof_t0 && dt > p->slow_ns) {
-        uint64_t known = p->prof_ge_ns + p->prof_io_ns + p->prof_sd_ns + p->prof_at3_ns + p->prof_mix_ns;
+        uint64_t known = p->prof_ge_ns + p->prof_io_ns + p->prof_sd_ns + p->prof_at3_ns + p->prof_mix_ns + p->prof_show_ns;
         uint64_t n = p->cpu->steps - p->prof_steps, nat = p->cpu->native_steps - p->prof_native;
         LOGI(SUB_MACHINE, "slow vblank %llu: %.1f ms (GE %.1f, disc %.1f for %llu KiB, save data %.1f, ATRAC %.1f, mixing %.1f, "
-             "the rest %.1f; %.2fM instructions, %.0f%% recompiled; %llu frames shown)", (unsigned long long)p->vblanks, (double)dt / 1e6, (double)p->prof_ge_ns / 1e6,
+             "showing the frame %.1f, the rest %.1f; %.2fM instructions, %.0f%% recompiled; %llu frames shown)", (unsigned long long)p->vblanks, (double)dt / 1e6, (double)p->prof_ge_ns / 1e6,
              (double)p->prof_io_ns / 1e6, (unsigned long long)(p->prof_io_bytes >> 10), (double)p->prof_sd_ns / 1e6,
-             (double)p->prof_at3_ns / 1e6, (double)p->prof_mix_ns / 1e6, (double)(dt > known ? dt - known : 0) / 1e6,
+             (double)p->prof_at3_ns / 1e6, (double)p->prof_mix_ns / 1e6, (double)p->prof_show_ns / 1e6, (double)(dt > known ? dt - known : 0) / 1e6,
              (double)n / 1e6, n ? 100.0 * (double)nat / (double)n : 100.0, (unsigned long long)p->frames);
     }
     p->prof_t0 = now;
     p->prof_steps = p->cpu->steps;
     p->prof_native = p->cpu->native_steps;
     p->prof_ge_ns = p->prof_io_ns = p->prof_io_bytes = p->prof_sd_ns = p->prof_at3_ns = p->prof_mix_ns = 0;
+    p->prof_show_ns = p->prof_wait_ns = 0;
 }
 
 static void vblank(psp *p)
