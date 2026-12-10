@@ -3,6 +3,7 @@
 #include "core/fs.h"
 #include "core/log.h"
 #include "core/paths.h"
+#include "recomp/known.h"
 #include "recomp/rw_rt.h"
 #include "recomp/tcc_build.h"
 
@@ -212,6 +213,7 @@ static double rt_trunc(double x) { return trunc(x); }
 static double rt_ceil(double x) { return ceil(x); }
 static double rt_floor(double x) { return floor(x); }
 static float rt_sqrtf(float x) { return sqrtf(x); }
+static int rt_known(alg_cpu *c, int id, uint32_t param) { return known_run(c, id, param) ? 1 : 0; }
 
 static const rw_rt *rt_api(void)
 {
@@ -225,6 +227,7 @@ static const rw_rt *rt_api(void)
     rt.f_ceil = rt_ceil;
     rt.f_floor = rt_floor;
     rt.f_sqrtf = rt_sqrtf;
+    rt.known = rt_known;
     return &rt;
 }
 

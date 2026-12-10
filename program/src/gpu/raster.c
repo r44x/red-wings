@@ -139,6 +139,17 @@ static void hd_mark(raster_hd *h, int x0, int y0, int x1, int y1, uint8_t v)
     if (v) h->any = true;
 }
 
+/* x0..x1, y0..y1 (exclusive) owned by the text, on a drawing thread (h->any was set as it was queued). */
+static void hd_own(raster_hd *h, int x0, int y0, int x1, int y1)
+{
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > h->w) x1 = h->w;
+    if (y1 > h->rows) y1 = h->rows;
+    if (x0 >= x1) return;
+    for (int y = y0; y < y1; y++) memset(h->own + (size_t)y * (size_t)h->w + (size_t)x0, 1, (size_t)(x1 - x0));
+}
+
 /* The layer of the target at addr, or NULL. */
 static raster_hd *hd_find(raster *r, uint32_t addr, int w, int bpp)
 {
@@ -678,6 +689,8 @@ typedef struct {
     const uint8_t *clut;              /* the loaded CLUT (16- and 32-bit indices) */
     int snap;                         /* queued: which palette copy (-1: none) */
     int band_n, band_i;               /* drawing only rows (y >> BAND_SHIFT) % band_n == band_i */
+    int band_x2;                      /* 1 in a 2x text layer: its rows 2y and 2y + 1 are the band's row y */
+    raster_hd *lay;                   /* a text job's layer (queued text, see run_jobs) */
     uint64_t npix;                    /* pixels written */
     uint8_t *own;                     /* drawing over a text layer: its mask (ownw x ownh), cleared where a pixel changes */
     int ownw, ownh;
@@ -692,14 +705,14 @@ static int band_next(const ctx *x, int y)
 {
     int b, k;
     if (x->band_n <= 1) return y;
-    b = y >> BAND_SHIFT;
+    b = y >> (BAND_SHIFT + x->band_x2);
     k = b % x->band_n;
     if (k == x->band_i) return y;
     b += (x->band_i - k + x->band_n) % x->band_n;
-    return b << BAND_SHIFT;
+    return b << (BAND_SHIFT + x->band_x2);
 }
 
-static bool band_owns(const ctx *x, int y) { return x->band_n <= 1 || (y >> BAND_SHIFT) % x->band_n == x->band_i; }
+static bool band_owns(const ctx *x, int y) { return x->band_n <= 1 || (y >> (BAND_SHIFT + x->band_x2)) % x->band_n == x->band_i; }
 
 static bool test(int func, int a, int b)
 {
@@ -2093,8 +2106,11 @@ static void fonts_table(raster *r, raster_fonts *f)
     uint32_t at;
     f->table_tried = true;
     if (!m) return;
-    for (uint32_t i = 0; i + k < n; i++)
-        if (m[i] == '0' && memcmp(m + i, start, k) == 0) { s = m + i; break; }
+    for (const uint8_t *q = m; q + k < m + n; q++) {
+        q = memchr(q, '0', (size_t)(m + n - k - q));
+        if (!q) break;
+        if (memcmp(q, start, k) == 0) { s = q; break; }
+    }
     if (!s) { LOGW(SUB_GPU, "game font: the game's character table wasn't found"); return; }
     at = lo + (uint32_t)(s - m);
     while (*s && f->nchars < FONT_MAX_CHARS && s < m + n) {
@@ -2190,17 +2206,96 @@ static int font_script(uint32_t cp)
     return cp >= 0x2E80u ? FONT_CJK : FONT_LATIN;
 }
 
+static void mt_run(raster *r, void (*fn)(void *, int), void *arg, int n);
+
+/* One row of a sheet's cells drawn again with the font (font_build): rows are independent (each
+   writes only its own rows of the copy), so they're drawn on every raster thread. */
+typedef struct {
+    raster *r;
+    const raster_fonts *f;
+    font_sheet *s;
+    const uint8_t *cov, *to_index;
+    const font_fit *fits;
+    uint8_t *state;   /* per cell: 1 drawn with the font, 2 kept (the font lacks it) */
+} font_rows;
+
+static void font_row(void *arg, int row)
+{
+    const font_rows *a = arg;
+    raster *r = a->r;
+    const raster_fonts *f = a->f;
+    font_sheet *s = a->s;
+    const font_fit *fits = a->fits;
+    int w = s->w, per = w / s->cell, n2 = 2 * s->cell, ow = 2 * w;
+    uint8_t *mask = malloc((size_t)n2 * (size_t)n2);
+    if (!mask) return;
+    for (int g = row * per; g < (row + 1) * per; g++) {
+        int num = s->first + g, cx = (g % per) * s->cell, cy = (g / per) * s->cell, ix0, iy0, ix1, iy1;
+        uint32_t cp;
+        float fx0, fy0, fx1, fy1, xs = 1.0f, inkw, want, ox, em, base;
+        const font_fit *fit;
+        if (num >= f->nchars) break;
+        cp = f->chars[num];
+        if (cp <= 0x20u || cp == 0x3000u || !font_ink(a->cov, w, cx, cy, s->cell, &ix0, &iy0, &ix1, &iy1)) continue;
+        if (!r->font->box(r->font->user, cp, &fx0, &fy0, &fx1, &fy1)) {
+            a->state[g] = 2;
+            continue;
+        }
+        a->state[g] = 1;
+        fit = &fits[font_script(cp)];
+        if (!fit->ok) continue;
+        em = fit->px;
+        base = fit->base;
+        if (fit == &fits[FONT_DIGIT] || fit == &fits[FONT_WIDE]) {
+            /* a number's digits: one size and width, each by its advance box */
+            float adv = r->font->advance ? r->font->advance(r->font->user, cp) : -1.0f;
+            if (adv < 0) adv = fx0 + fx1;
+            xs = fit->xs;
+            ox = fit->mid - adv * 0.5f * em * xs;
+        } else {
+            /* any letter clearly taller or shorter than the game's: as high as the game's, on the
+               same bottom edge. Kana and kanji keep the font's proportions (a bitmap font fills the
+               cell with エ as with 田). */
+            if (fy1 > fy0) {
+                float ratio = 2.0f * (float)(iy1 - iy0) / ((fy1 - fy0) * em);
+                bool ja = fit != &fits[FONT_LATIN] && fit != &fits[FONT_CJK];
+                ja = ja || (cp >= 0x4E00u && cp <= 0x9FFFu);
+                if (!ja && (ratio > 1.35f || ratio < 0.75f)) {
+                    em *= ratio;
+                    base = 2.0f * (float)iy1 + fy0 * em;
+                }
+            }
+            inkw = (fx1 - fx0) * em;
+            want = 2.0f * (float)(ix1 - ix0) + 2.0f;   /* the game's ink (a pixel of slack each side at 1x) */
+            if (inkw > 0 && inkw > want) xs = want / inkw;
+            ox = (float)(ix0 + ix1) - (fx0 + fx1) * 0.5f * em * xs;
+        }
+        memset(mask, 0, (size_t)n2 * (size_t)n2);
+        r->font->paint(r->font->user, cp, em, xs, ox, base, mask, n2, n2);
+        for (int y = 0; y < n2; y++) {
+            uint8_t *orow = s->out + (size_t)(2 * cy + y) * (size_t)(ow / 2);
+            for (int x = 0; x < n2; x++) {
+                int ox2 = 2 * cx + x;
+                uint8_t v = a->to_index[mask[y * n2 + x]];
+                orow[ox2 / 2] = (uint8_t)((ox2 & 1) ? (orow[ox2 / 2] & 0x0F) | v << 4 : (orow[ox2 / 2] & 0xF0) | v);
+            }
+        }
+    }
+    free(mask);
+}
+
 /* Draws the copy of sheet s from its pixels px (swizzled) and palette; false when the sizes aren't
    known yet (a later page seen before the one holding "H"). */
 static bool font_build(raster *r, raster_fonts *f, font_sheet *s, const uint8_t *px)
 {
-    int w = s->w, h = s->h, per = w / s->cell, rows = h / s->cell, n2 = 2 * s->cell, ow = 2 * w, drawn = 0, kept = 0;
+    int w = s->w, h = s->h, per = w / s->cell, rows = h / s->cell, ow = 2 * w, drawn = 0, kept = 0;
     char lacks[160];
     size_t nl = 0;
-    uint8_t *cov = malloc((size_t)w * (size_t)h), *mask = malloc((size_t)n2 * (size_t)n2), to_index[256];
+    uint8_t *cov = malloc((size_t)w * (size_t)h), *state = calloc((size_t)(per * rows), 1), to_index[256];
     font_fit fits[6];
+    font_rows job;
     static const uint32_t refs[6] = {'H', 0x3042, 0x30A2, 0x7530, '0', 0xFF10};   /* H あ ア 田 0 ０ */
-    if (!cov || !mask) { free(cov); free(mask); return false; }
+    if (!cov || !state) { free(cov); free(state); return false; }
     /* coverage in rows (PSP swizzle: 16-byte x 8-row blocks) */
     for (int blk = 0; blk < w * h / 2 / 128; blk++) {
         const uint8_t *b = px + (size_t)blk * 128;
@@ -2239,65 +2334,26 @@ static bool font_build(raster *r, raster_fonts *f, font_sheet *s, const uint8_t 
     if (!fits[FONT_KATAKANA].ok) fits[FONT_KATAKANA] = fits[FONT_HIRAGANA];
     if (!fits[FONT_DIGIT].ok) fits[FONT_DIGIT] = fits[FONT_LATIN];
     if (!fits[FONT_WIDE].ok) fits[FONT_WIDE] = fits[FONT_CJK];
-    if (!fits[FONT_LATIN].ok) { free(cov); free(mask); return false; }
+    if (!fits[FONT_LATIN].ok) { free(cov); free(state); return false; }
+    job.r = r;
+    job.f = f;
+    job.s = s;
+    job.cov = cov;
+    job.to_index = to_index;
+    job.fits = fits;
+    job.state = state;
+    mt_run(r, font_row, &job, rows);
     for (int g = 0; g < per * rows; g++) {
-        int num = s->first + g, cx = (g % per) * s->cell, cy = (g / per) * s->cell, ix0, iy0, ix1, iy1;
-        uint32_t cp;
-        float fx0, fy0, fx1, fy1, xs = 1.0f, inkw, want, ox, em, base;
-        const font_fit *fit;
-        if (num >= f->nchars) break;
-        cp = f->chars[num];
-        if (cp <= 0x20u || cp == 0x3000u || !font_ink(cov, w, cx, cy, s->cell, &ix0, &iy0, &ix1, &iy1)) continue;
-        if (!r->font->box(r->font->user, cp, &fx0, &fy0, &fx1, &fy1)) {
-            kept++;
-            if (nl + 8 < sizeof lacks) nl += (size_t)snprintf(lacks + nl, sizeof lacks - nl, " U+%04X", cp);
-            continue;
-        }
-        drawn++;
-        fit = &fits[font_script(cp)];
-        if (!fit->ok) continue;
-        em = fit->px;
-        base = fit->base;
-        if (fit == &fits[FONT_DIGIT] || fit == &fits[FONT_WIDE]) {
-            /* a number's digits: one size and width, each by its advance box */
-            float adv = r->font->advance ? r->font->advance(r->font->user, cp) : -1.0f;
-            if (adv < 0) adv = fx0 + fx1;
-            xs = fit->xs;
-            ox = fit->mid - adv * 0.5f * em * xs;
-        } else {
-            /* any letter clearly taller or shorter than the game's: as high as the game's, on the
-               same bottom edge. Kana and kanji keep the font's proportions (a bitmap font fills the
-               cell with エ as with 田). */
-            if (fy1 > fy0) {
-                float ratio = 2.0f * (float)(iy1 - iy0) / ((fy1 - fy0) * em);
-                bool ja = fit != &fits[FONT_LATIN] && fit != &fits[FONT_CJK];
-                ja = ja || (cp >= 0x4E00u && cp <= 0x9FFFu);
-                if (!ja && (ratio > 1.35f || ratio < 0.75f)) {
-                    em *= ratio;
-                    base = 2.0f * (float)iy1 + fy0 * em;
-                }
-            }
-            inkw = (fx1 - fx0) * em;
-            want = 2.0f * (float)(ix1 - ix0) + 2.0f;   /* the game's ink (a pixel of slack each side at 1x) */
-            if (inkw > 0 && inkw > want) xs = want / inkw;
-            ox = (float)(ix0 + ix1) - (fx0 + fx1) * 0.5f * em * xs;
-        }
-        memset(mask, 0, (size_t)n2 * (size_t)n2);
-        r->font->paint(r->font->user, cp, em, xs, ox, base, mask, n2, n2);
-        for (int y = 0; y < n2; y++) {
-            uint8_t *row = s->out + (size_t)(2 * cy + y) * (size_t)(ow / 2);
-            for (int x = 0; x < n2; x++) {
-                int ox2 = 2 * cx + x;
-                uint8_t v = to_index[mask[y * n2 + x]];
-                row[ox2 / 2] = (uint8_t)((ox2 & 1) ? (row[ox2 / 2] & 0x0F) | v << 4 : (row[ox2 / 2] & 0xF0) | v);
-            }
-        }
+        if (state[g] == 1) drawn++;
+        if (state[g] != 2) continue;
+        kept++;
+        if (nl + 8 < sizeof lacks) nl += (size_t)snprintf(lacks + nl, sizeof lacks - nl, " U+%04X", f->chars[s->first + g]);
     }
     lacks[nl] = 0;
     LOGI(SUB_GPU, "game font: sheet at 0x%08X: %d letters drawn with the font, %d kept as the game's (the font lacks them:%s)",
          s->addr, drawn, kept, kept ? lacks : " none");
     free(cov);
-    free(mask);
+    free(state);
     return true;
 }
 
@@ -2414,20 +2470,30 @@ static void words_build(raster *r, font_sheet *s, const uint8_t *px)
         }
         /* the edge: the letters grown by reach pixels (2 for 1 at 1x; a wider glow fades out), or
            moved 1 to 2 pixels down and right */
-        for (int y = 2 * y0; y < 2 * (y0 + chh); y++)
-            for (int x = 2 * x0; x < 2 * (x0 + cw); x++) {
-                int m = 0;
-                for (int dy = -reach; dy <= reach; dy++)
-                    for (int dx = -reach; dx <= reach; dx++) {
-                        int yy = y - dy, xx = x - dx, d2 = dx * dx + dy * dy, v;
-                        if (!edged || (shadow ? (dx < 1 || dy < 1 || dx > 2 || dy > 2) : d2 > reach * reach + 1)) continue;
-                        if (yy < 2 * y0 || yy >= 2 * (y0 + chh) || xx < 2 * x0 || xx >= 2 * (x0 + cw)) continue;
-                        v = fill[yy * ow + xx];
-                        if (reach > 2 && d2 > 4) v = v * (reach * reach + 1 - d2) / (reach * reach - 3);
-                        if (v > m) m = v;
+        {
+            int nofs = 0, ody[169], odx[169], od2[169];   /* the neighbours that count, (2 * 6 + 1)^2 at most */
+            for (int dy = -reach; dy <= reach && edged; dy++)
+                for (int dx = -reach; dx <= reach; dx++) {
+                    int d2 = dx * dx + dy * dy;
+                    if (shadow ? (dx < 1 || dy < 1 || dx > 2 || dy > 2) : d2 > reach * reach + 1) continue;
+                    ody[nofs] = dy;
+                    odx[nofs] = dx;
+                    od2[nofs++] = d2;
+                }
+            /* each pixel: the most of its neighbours' ink (faded with distance), spread from the inked ones */
+            for (int y = 2 * y0; y < 2 * (y0 + chh); y++) memset(edge + y * ow + 2 * x0, 0, (size_t)(2 * cw));
+            for (int yy = 2 * y0; yy < 2 * (y0 + chh); yy++)
+                for (int xx = 2 * x0; xx < 2 * (x0 + cw); xx++) {
+                    int f0 = fill[yy * ow + xx];
+                    if (!f0) continue;
+                    for (int k = 0; k < nofs; k++) {
+                        int y = yy + ody[k], x = xx + odx[k], v = f0;
+                        if (y < 2 * y0 || y >= 2 * (y0 + chh) || x < 2 * x0 || x >= 2 * (x0 + cw)) continue;
+                        if (reach > 2 && od2[k] > 4) v = v * (reach * reach + 1 - od2[k]) / (reach * reach - 3);
+                        if (v > edge[y * ow + x]) edge[y * ow + x] = (uint8_t)v;
                     }
-                edge[y * ow + x] = (uint8_t)m;
-            }
+                }
+        }
         for (int y = 2 * y0; y < 2 * (y0 + chh); y++)
             for (int x = 2 * x0; x < 2 * (x0 + cw); x++) {
                 int f = fill[y * ow + x], e = edge[y * ow + x], al = f > e ? f : e, best = 0, bd = 1 << 30;
@@ -2593,11 +2659,19 @@ static bool setup_hd(raster *r, const ctx *x, ctx *h, raster_hd **lay)
     if (x->tex && !x->clear) {
         *h = *x;
         if (fonts_use(r, x, h)) {
-            /* the layer is drawn here at once, over what the primitives before left in VRAM */
-            raster_flush(r);
-            c = hd_get(r, fbp, x->fbw, x->fbbpp, x->sy1 + 1);
+            /* the layer's text is queued with the rest (run_jobs); a new or grown layer (its memory
+               moves) waits until what is queued is drawn */
+            c = hd_find(r, fbp, x->fbw, x->fbbpp);
+            if (!c || c->rows < (x->sy1 + 1 < 272 ? 272 : x->sy1 + 1 > 512 ? 512 : x->sy1 + 1)) {
+                raster_flush(r);
+                c = hd_get(r, fbp, x->fbw, x->fbbpp, x->sy1 + 1);
+            } else {
+                c->used = ++r->hd_tick;
+            }
             if (!c) return false;
             h->s = 2;
+            h->band_x2 = 1;
+            h->lay = c;
             h->fb = c->px;
             h->fbw = x->fbw * 2;
             h->zb = NULL;
@@ -2652,10 +2726,16 @@ static void up(const ctx *h, const vtx *a, vtx *o)
 
 enum { J_TRI, J_SPRITE, J_LINE, J_POINT };
 
+/* or'ed into a job's kind: a text primitive's 2x pass into its context's layer. On each band it
+   brings the layer's pixels in the job's 1x box up to date from VRAM, draws, and owns the box, so
+   it sees what the primitives queued before it drew there, as when drawn at once. */
+#define J_TEXT 8
+
 typedef struct {
     uint8_t kind;
     int cx;               /* its context in the queue */
     int y0, y1;           /* rows it may draw on (a pixel or more of margin, within the scissor) */
+    int bx0, bx1;         /* a text job: the 1x columns of its box (bx1 exclusive; rows y0 to y1) */
     vtx v[3];
 } job;
 
@@ -2726,6 +2806,22 @@ static void run_jobs(raster_mt *mt, int band_i, int band_n, uint64_t *npix)
             x.band_n = band_n;
             x.band_i = band_i;
             x.npix = 0;
+        }
+        if (j->kind & J_TEXT) {
+            int y0 = j->y0, y1 = j->y1 + 1;
+            if (band_n > 1) {
+                if (y0 < band_i << BAND_SHIFT) y0 = band_i << BAND_SHIFT;
+                if (y1 > (band_i + 1) << BAND_SHIFT) y1 = (band_i + 1) << BAND_SHIFT;
+            }
+            hd_sync(x.r, x.lay, j->bx0, y0, j->bx1, y1);
+            switch (j->kind & ~J_TEXT) {
+            case J_TRI: draw_triangle(&x, &j->v[0], &j->v[1], &j->v[2]); break;
+            case J_SPRITE: draw_sprite(&x, &j->v[0], &j->v[1]); break;
+            case J_LINE: draw_line(&x, &j->v[0], &j->v[1]); break;
+            default: draw_point(&x, &j->v[0]); break;
+            }
+            hd_own(x.lay, j->bx0, y0, j->bx1, y1);
+            continue;
         }
         switch (j->kind) {
         case J_TRI: draw_triangle(&x, &j->v[0], &j->v[1], &j->v[2]); break;
@@ -3081,13 +3177,13 @@ static void queue_ctx(raster *r, const ctx *x, const ctx *h, int *xi, int *hi)
         target_of(r, x, true, &lo, &top, &w);
         ok = add_target(mt, lo, top, w);
     }
-    if (!ok || mt->nctx + 2 > 4096) {
+    if (!ok || mt->nctx + 3 > 4096) {
         raster_flush(r);
         target_of(r, x, false, &lo, &top, &w);
         add_target(mt, lo, top, w);
         if (uses_z(x)) { target_of(r, x, true, &lo, &top, &w); add_target(mt, lo, top, w); }
     }
-    if (mt->nctx + 2 > mt->cctx) {
+    if (mt->nctx + 3 > mt->cctx) {
         int c = mt->cctx ? mt->cctx * 2 : 64;
         ctx *n = realloc(mt->ctxs, (size_t)c * sizeof *n);
         if (!n) { *xi = *hi = -1; return; }
@@ -3120,6 +3216,12 @@ static void queue_ctx(raster *r, const ctx *x, const ctx *h, int *xi, int *hi)
             mt->ctxs[mt->nctx] = *h;
             mt->ctxs[mt->nctx].snap = snap;
             *hi = mt->nctx++;
+            if (h->linear) {   /* the same sampled nearest, for text drawn one texel to a pixel (one_to_one) */
+                mt->ctxs[mt->nctx] = *h;
+                mt->ctxs[mt->nctx].snap = snap;
+                mt->ctxs[mt->nctx].linear = false;
+                mt->nctx++;
+            }
         }
     }
 }
@@ -3130,7 +3232,7 @@ typedef struct {
     ctx *x, *h;           /* the 1x context and, for text, the 2x layer's (else NULL) */
     raster_hd *lay;       /* the target's text layer: drawn (h) or drawn over (NULL when none) */
     bool q;
-    int xi, hi;
+    int xi, hi;           /* queued: the contexts' numbers (hi + 1: h sampled nearest, when h is bilinear) */
     bool self;            /* the texture may take in the target (before_prim) */
     bool flush_after;     /* its texture couldn't be recorded: draw the queue at the end */
     int n0;               /* the queue's length before this primitive's jobs */
@@ -3241,33 +3343,56 @@ static bool one_to_one(int kind, const vtx *a, const vtx *b, const vtx *c)
     return fabsf(fabsf(dudx) - 1.0f) < 0.01f && fabsf(fabsf(dvdy) - 1.0f) < 0.01f && fabsf(dudy) < 0.01f && fabsf(dvdx) < 0.01f;
 }
 
-/* At 1x, and text in its 2x layer too: drawn here at once, over the layer's pixels brought up to
-   date from VRAM, which it then owns. (Anything else takes back the pixels it changes as it draws
-   them: ctx.own.) */
+/* At 1x, and text in its 2x layer too, first: over the layer's pixels in its box brought up to date
+   from VRAM as the primitives before left it, which it then owns (a job on the drawing threads, or
+   here at once). Anything else takes back the pixels it changes as it draws them (ctx.own). */
 static void emit(emitter *e, int kind, const vtx *a, const vtx *b, const vtx *c)
 {
-    emit_one(e, kind, e->x, e->xi, a, b, c);
     if (e->lay && e->h) {
         int x0, y0, x1, y1;
+        bool nearest = e->h->linear && one_to_one(kind, a, b, c);   /* see one_to_one */
+        vtx A, B, C;
         prim_box(e->x, a, b, c, &x0, &y0, &x1, &y1);
-        {
-            vtx A, B, C;
-            hd_sync(e->r, e->lay, x0, y0, x1, y1);
-            up(e->h, a, &A);
-            if (b) up(e->h, b, &B);
-            if (c) up(e->h, c, &C);
-            if (e->h->linear && one_to_one(kind, a, b, c)) {
-                ctx nn = *e->h;   /* see one_to_one */
-                nn.linear = false;
-                nn.npix = 0;
-                draw_now(&nn, kind, &A, b ? &B : NULL, c ? &C : NULL);
-                e->h->npix += nn.npix;
-            } else {
-                draw_now(e->h, kind, &A, b ? &B : NULL, c ? &C : NULL);
+        memset(&B, 0, sizeof B);
+        memset(&C, 0, sizeof C);
+        up(e->h, a, &A);
+        if (b) up(e->h, b, &B);
+        if (c) up(e->h, c, &C);
+        if (e->q) {
+            raster_mt *mt = e->r->mt;
+            job *j;
+            if (e->hi >= 0 && x0 < x1 && y0 < y1) {
+                if (mt->njob == mt->cjob) {
+                    int n = mt->cjob ? mt->cjob * 2 : 1024;
+                    job *nj = realloc(mt->jobs, (size_t)n * sizeof *nj);
+                    if (!nj) return;
+                    mt->jobs = nj;
+                    mt->cjob = n;
+                }
+                j = &mt->jobs[mt->njob++];
+                j->kind = (uint8_t)(kind | J_TEXT);
+                j->cx = e->hi + (nearest ? 1 : 0);
+                j->y0 = y0;
+                j->y1 = y1 - 1;
+                j->bx0 = x0;
+                j->bx1 = x1;
+                j->v[0] = A;
+                if (b) j->v[1] = B;
+                if (c) j->v[2] = C;
+                if (j->y1 > mt->maxrow) mt->maxrow = j->y1;
+                e->lay->any = true;
             }
+        } else {
+            ctx nn = *e->h;
+            nn.linear = nearest ? false : nn.linear;
+            nn.npix = 0;
+            hd_sync(e->r, e->lay, x0, y0, x1, y1);
+            draw_now(&nn, kind, &A, b ? &B : NULL, c ? &C : NULL);
+            e->h->npix += nn.npix;
             hd_mark(e->lay, x0, y0, x1, y1, 1);
         }
     }
+    emit_one(e, kind, e->x, e->xi, a, b, c);
 }
 
 static void emit_begin(emitter *e, raster *r, ctx *x, ctx *h, raster_hd *lay, bool self)
@@ -3284,7 +3409,7 @@ static void emit_begin(emitter *e, raster *r, ctx *x, ctx *h, raster_hd *lay, bo
     e->vmax = -1e30f;
     texture_of(r, x, &e->tlo, &e->thi);
     if (!e->q) return;
-    queue_ctx(r, x, NULL, &e->xi, &e->hi);
+    queue_ctx(r, x, h && lay ? h : NULL, &e->xi, &e->hi);
     e->n0 = r->mt->njob;
     /* a texture in VRAM: a primitive drawing there later waits until this one is drawn */
     if (!self && e->thi > e->tlo && (e->tlo >> 24) == (PSP_VRAM_BASE >> 24) && !add_read(r->mt, e->tlo, e->thi))

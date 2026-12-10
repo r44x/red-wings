@@ -143,16 +143,29 @@ static inline uint32_t alg_sub_trap(alg_cpu *c, uint32_t a, uint32_t b)
     return r;
 }
 
-/* slt, seb and seh as expressions too, for the generated code (the functions are the same) */
+/* The simple operations as expressions too, for the generated code (TinyCC inlines nothing: a call
+   each); the functions use the same ones. _K: a shift of 1 to 31 known when the code is generated
+   (0 is a move); a, s and m are read more than once, so plain values only. */
 #define ALG_SLT(a, b) ((uint32_t)((int32_t)(a) < (int32_t)(b)))
 #define ALG_SEB(a) ((uint32_t)(int32_t)(int8_t)(uint8_t)(a))
 #define ALG_SEH(a) ((uint32_t)(int32_t)(int16_t)(uint16_t)(a))
+#define ALG_ROTR_K(a, s) ((a) >> (s) | (a) << (32u - (s)))
+#define ALG_SRA_K(a, s) ((a) >> (s) | (0u - ((a) >> 31)) << (32u - (s)))
+#define ALG_MAX(a, b) ((int32_t)(a) > (int32_t)(b) ? (a) : (b))
+#define ALG_MIN(a, b) ((int32_t)(a) < (int32_t)(b) ? (a) : (b))
+/* ext and ins with their mask m: (1 << size) - 1, all ones for 32 bits */
+#define ALG_EXT_M(rs, pos, m) ((rs) >> (pos) & (m))
+#define ALG_INS_M(rt, rs, pos, m) (((rt) & ~((m) << (pos))) | (((rs) << (pos)) & ((m) << (pos))))
+#define ALG_FIELD_MASK(size) ((size) >= 32 ? ~0u : (1u << (size)) - 1u)
+/* mult and multu as statements (hi:lo from the 64-bit product) */
+#define ALG_MULT(c, a, b) do { int64_t p_ = (int64_t)(int32_t)(a) * (int32_t)(b); (c)->lo = (uint32_t)p_; (c)->hi = (uint32_t)((uint64_t)p_ >> 32); } while (0)
+#define ALG_MULTU(c, a, b) do { uint64_t p_ = (uint64_t)(a) * (b); (c)->lo = (uint32_t)p_; (c)->hi = (uint32_t)(p_ >> 32); } while (0)
 static inline uint32_t alg_slt(uint32_t a, uint32_t b) { return ALG_SLT(a, b); }
 static inline uint32_t alg_sltu(uint32_t a, uint32_t b) { return a < b; }
-static inline uint32_t alg_sra(uint32_t a, uint32_t s) { s &= 31; return (uint32_t)(int32_t)a >> s | (a >> 31 && s ? ~0u << (32 - s) : 0); }
-static inline uint32_t alg_rotr(uint32_t a, uint32_t s) { s &= 31; return s ? a >> s | a << (32 - s) : a; }
-static inline uint32_t alg_max(uint32_t a, uint32_t b) { return (int32_t)a > (int32_t)b ? a : b; }
-static inline uint32_t alg_min(uint32_t a, uint32_t b) { return (int32_t)a < (int32_t)b ? a : b; }
+static inline uint32_t alg_sra(uint32_t a, uint32_t s) { s &= 31; return s ? ALG_SRA_K(a, s) : a; }
+static inline uint32_t alg_rotr(uint32_t a, uint32_t s) { s &= 31; return s ? ALG_ROTR_K(a, s) : a; }
+static inline uint32_t alg_max(uint32_t a, uint32_t b) { return ALG_MAX(a, b); }
+static inline uint32_t alg_min(uint32_t a, uint32_t b) { return ALG_MIN(a, b); }
 
 static inline uint32_t alg_clz(uint32_t a)
 {
@@ -174,29 +187,16 @@ static inline uint32_t alg_bitrev(uint32_t a)
     return r;
 }
 
-static inline uint32_t alg_ext(uint32_t rs, uint32_t pos, uint32_t size)
-{
-    uint32_t v = rs >> pos;
-    return size >= 32 ? v : v & ((1u << size) - 1);
-}
+static inline uint32_t alg_ext(uint32_t rs, uint32_t pos, uint32_t size) { return ALG_EXT_M(rs, pos, ALG_FIELD_MASK(size)); }
 
 static inline uint32_t alg_ins(uint32_t rt, uint32_t rs, uint32_t pos, uint32_t size)
 {
-    uint32_t mask = (size >= 32 ? ~0u : (1u << size) - 1) << pos;
-    return (rt & ~mask) | ((rs << pos) & mask);
+    uint32_t m = ALG_FIELD_MASK(size);
+    return ALG_INS_M(rt, rs, pos, m);
 }
 
-static inline void alg_mult(alg_cpu *c, uint32_t a, uint32_t b)
-{
-    int64_t p = (int64_t)(int32_t)a * (int32_t)b;
-    c->lo = (uint32_t)p; c->hi = (uint32_t)((uint64_t)p >> 32);
-}
-
-static inline void alg_multu(alg_cpu *c, uint32_t a, uint32_t b)
-{
-    uint64_t p = (uint64_t)a * b;
-    c->lo = (uint32_t)p; c->hi = (uint32_t)(p >> 32);
-}
+static inline void alg_mult(alg_cpu *c, uint32_t a, uint32_t b) { ALG_MULT(c, a, b); }
+static inline void alg_multu(alg_cpu *c, uint32_t a, uint32_t b) { ALG_MULTU(c, a, b); }
 
 static inline uint64_t alg_hilo(const alg_cpu *c) { return (uint64_t)c->hi << 32 | c->lo; }
 static inline void alg_set_hilo(alg_cpu *c, uint64_t v) { c->lo = (uint32_t)v; c->hi = (uint32_t)(v >> 32); }

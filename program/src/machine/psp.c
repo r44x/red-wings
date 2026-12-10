@@ -217,10 +217,10 @@ static void slow_vblank(psp *p)
         uint64_t known = p->prof_ge_ns + p->prof_io_ns + p->prof_sd_ns + p->prof_at3_ns + p->prof_mix_ns;
         uint64_t n = p->cpu->steps - p->prof_steps, nat = p->cpu->native_steps - p->prof_native;
         LOGI(SUB_MACHINE, "slow vblank %llu: %.1f ms (GE %.1f, disc %.1f for %llu KiB, save data %.1f, ATRAC %.1f, mixing %.1f, "
-             "the rest %.1f; %.2fM instructions, %.0f%% recompiled)", (unsigned long long)p->vblanks, (double)dt / 1e6, (double)p->prof_ge_ns / 1e6,
+             "the rest %.1f; %.2fM instructions, %.0f%% recompiled; %llu frames shown)", (unsigned long long)p->vblanks, (double)dt / 1e6, (double)p->prof_ge_ns / 1e6,
              (double)p->prof_io_ns / 1e6, (unsigned long long)(p->prof_io_bytes >> 10), (double)p->prof_sd_ns / 1e6,
              (double)p->prof_at3_ns / 1e6, (double)p->prof_mix_ns / 1e6, (double)(dt > known ? dt - known : 0) / 1e6,
-             (double)n / 1e6, n ? 100.0 * (double)nat / (double)n : 100.0);
+             (double)n / 1e6, n ? 100.0 * (double)nat / (double)n : 100.0, (unsigned long long)p->frames);
     }
     p->prof_t0 = now;
     p->prof_steps = p->cpu->steps;

@@ -13,7 +13,7 @@
 #include "cpu/allegrex.h"
 #endif
 
-#define RW_MODULE_ABI 3
+#define RW_MODULE_ABI 4
 
 typedef struct {
     uint32_t abi;                              /* RW_MODULE_ABI the program was built with */
@@ -26,6 +26,8 @@ typedef struct {
     double (*f_ceil)(double);
     double (*f_floor)(double);
     float (*f_sqrtf)(float);
+    /* a known routine (recomp/known.h) at c->pc: run natively and returned from (1), or not (0) */
+    int (*known)(alg_cpu *c, int id, uint32_t param);
 } rw_rt;
 
 typedef struct {

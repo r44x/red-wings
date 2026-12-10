@@ -60,6 +60,7 @@ add_library(rw_core STATIC
   src/recomp/tcc_build.c
   src/recomp/codegen.c
   src/recomp/recomp.c
+  src/recomp/known.c
   src/crypto/sha1.c
   src/formats/storage.c
   src/formats/iso9660.c
@@ -291,7 +292,7 @@ endif()
 # ---- tests (never game data) ----------------------------------------------------------------
 if(RW_BUILD_TESTS)
   enable_testing()
-  foreach(t core formats chd cpu savedata movie atrac gpu)
+  foreach(t core formats chd cpu savedata movie atrac gpu known)
     add_executable(test_${t} tests/test_${t}.c)
     target_link_libraries(test_${t} PRIVATE rw_core)
     target_compile_options(test_${t} PRIVATE ${RW_WARNINGS})

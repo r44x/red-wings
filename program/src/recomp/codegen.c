@@ -22,6 +22,7 @@
 #include "recomp/codegen.h"
 
 #include "cpu/allegrex_ops.h"   /* alg_vidx: VFPU lanes are worked out when the C is written */
+#include "recomp/known.h"
 
 #include "core/fs.h"
 #include "core/log.h"
@@ -168,7 +169,6 @@ typedef struct {
     uint32_t words;
     uint8_t *entry;             /* per word: a function starts here */
     uint8_t *cand;              /* per word: already a pointer candidate */
-    uint8_t *extra;             /* per word: a hint inside a function's code, one of its block starts */
     u32s *visit;                /* when set, explore lists every word it reaches */
     uint32_t *blk, *seen;       /* per word: the stamp of the exploration that made it a block start / reached it */
     uint32_t stamp;
@@ -280,6 +280,7 @@ typedef struct {
     cg *g;
     uint32_t entry;
     uint64_t insns, native;
+    int known;            /* known routines found (recomp/known.h) */
 } em;
 
 static bool is_block(const em *e, uint32_t a)
@@ -423,8 +424,10 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
     case 0x00:
         switch (FUNCT(inst)) {
         case 0x00: if (W(d)) fprintf(f, "R[%u] = R[%u] << %u;", d, t, sa); break;
-        case 0x02: if (W(d)) fprintf(f, (s & 1) ? "R[%u] = alg_rotr(R[%u], %u);" : "R[%u] = R[%u] >> %u;", d, t, sa); break;
-        case 0x03: if (W(d)) fprintf(f, "R[%u] = alg_sra(R[%u], %u);", d, t, sa); break;
+        case 0x02:
+            if (W(d)) fprintf(f, !sa ? "R[%u] = R[%u];" : (s & 1) ? "R[%u] = ALG_ROTR_K(R[%u], %uu);" : "R[%u] = R[%u] >> %u;", d, t, sa);
+            break;
+        case 0x03: if (W(d)) fprintf(f, sa ? "R[%u] = ALG_SRA_K(R[%u], %uu);" : "R[%u] = R[%u];", d, t, sa); break;
         case 0x04: if (W(d)) fprintf(f, "R[%u] = R[%u] << (R[%u] & 31);", d, t, s); break;
         case 0x06: if (W(d)) fprintf(f, (sa & 1) ? "R[%u] = alg_rotr(R[%u], R[%u]);" : "R[%u] = R[%u] >> (R[%u] & 31);", d, t, s); break;
         case 0x07: if (W(d)) fprintf(f, "R[%u] = alg_sra(R[%u], R[%u]);", d, t, s); break;
@@ -437,8 +440,8 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
         case 0x13: fprintf(f, "c->lo = R[%u];", s); break;
         case 0x16: if (W(d)) fprintf(f, "R[%u] = alg_clz(R[%u]);", d, s); break;
         case 0x17: if (W(d)) fprintf(f, "R[%u] = alg_clz(~R[%u]);", d, s); break;
-        case 0x18: fprintf(f, "alg_mult(c, R[%u], R[%u]);", s, t); break;
-        case 0x19: fprintf(f, "alg_multu(c, R[%u], R[%u]);", s, t); break;
+        case 0x18: fprintf(f, "ALG_MULT(c, R[%u], R[%u]);", s, t); break;
+        case 0x19: fprintf(f, "ALG_MULTU(c, R[%u], R[%u]);", s, t); break;
         case 0x1A: fprintf(f, "alg_div(c, R[%u], R[%u]);", s, t); break;
         case 0x1B: fprintf(f, "alg_divu(c, R[%u], R[%u]);", s, t); break;
         case 0x1C: fprintf(f, "alg_madd(c, R[%u], R[%u]);", s, t); break;
@@ -456,8 +459,8 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
         case 0x27: if (W(d)) fprintf(f, "R[%u] = ~(R[%u] | R[%u]);", d, s, t); break;
         case 0x2A: if (W(d)) fprintf(f, "R[%u] = ALG_SLT(R[%u], R[%u]);", d, s, t); break;
         case 0x2B: if (W(d)) fprintf(f, "R[%u] = R[%u] < R[%u];", d, s, t); break;
-        case 0x2C: if (W(d)) fprintf(f, "R[%u] = alg_max(R[%u], R[%u]);", d, s, t); break;
-        case 0x2D: if (W(d)) fprintf(f, "R[%u] = alg_min(R[%u], R[%u]);", d, s, t); break;
+        case 0x2C: if (W(d)) fprintf(f, "R[%u] = ALG_MAX(R[%u], R[%u]);", d, s, t); break;
+        case 0x2D: if (W(d)) fprintf(f, "R[%u] = ALG_MIN(R[%u], R[%u]);", d, s, t); break;
         case 0x2E: fprintf(f, "alg_msub(c, R[%u], R[%u]);", s, t); break;
         case 0x2F: fprintf(f, "alg_msubu(c, R[%u], R[%u]);", s, t); break;
         default: {   /* traps */
@@ -522,8 +525,8 @@ static void emit_op(em *e, uint32_t inst, uint32_t a, const char *npc, uint32_t 
         break;
     case 0x1F:
         switch (FUNCT(inst)) {
-        case 0x00: if (W(t)) fprintf(f, "R[%u] = alg_ext(R[%u], %u, %u);", t, s, sa, d + 1); break;
-        case 0x04: if (W(t)) fprintf(f, "R[%u] = alg_ins(R[%u], R[%u], %u, %u);", t, t, s, sa, d - sa + 1); break;
+        case 0x00: if (W(t)) fprintf(f, "R[%u] = ALG_EXT_M(R[%u], %uu, 0x%Xu);", t, s, sa, ALG_FIELD_MASK(d + 1)); break;
+        case 0x04: if (W(t) && d >= sa) fprintf(f, "R[%u] = ALG_INS_M(R[%u], R[%u], %uu, 0x%Xu);", t, t, s, sa, ALG_FIELD_MASK(d - sa + 1)); break;
         default: {
             const char *fn = sa == 0x02 ? "alg_wsbh" : sa == 0x03 ? "alg_wsbw" : sa == 0x10 ? "ALG_SEB" : sa == 0x14 ? "alg_bitrev" : "ALG_SEH";
             if (W(d)) fprintf(f, "R[%u] = %s(R[%u]);", d, fn, t);
@@ -723,26 +726,32 @@ static void emit_function(em *e, uint32_t entry, u32s *table_pc, u32s *table_fn,
 {
     cg *g = e->g;
     FILE *f = e->f;
-    u32s seen = {0};
-    g->visit = &seen;
+    uint32_t words[512], n = 0, param = 0, resume_off = 0;
+    int known, resume = KNOWN_NONE;
     explore(g, entry, true, NULL, NULL, MAX_FN_INSNS);
-    g->visit = NULL;
-    /* hints in this function's code: entered there too (one block ends where the next starts) */
-    for (size_t k = 0; k < seen.n; k++) {
-        uint32_t a = seen.v[k];
-        if (g->extra[widx(g, a)] && g->blk[widx(g, a)] != g->stamp) {
-            g->blk[widx(g, a)] = g->stamp;
-            push(&g->blocks, a);
-        }
-    }
-    free(seen.v);
     qsort(g->blocks.v, g->blocks.n, sizeof *g->blocks.v, cmp_u32);
     e->entry = entry;
+    /* a known routine (recomp/known.h) runs natively when it can, from its entry */
+    while (n < 512 && in_text(g, entry + 4 * n) && fetch(g->c, entry + 4 * n, &words[n])) n++;
+    known = known_match(words, n, &param);
+    if (known != KNOWN_NONE) {
+        LOGI(SUB_CPU, "recompiler: %s at 0x%08X runs natively", known_name(known), entry);
+        e->known++;
+        resume = known_resume(known, &resume_off);
+    }
     /* entered at any block: the entry itself first (calls), then a switch (TinyCC: a binary search) */
-    fprintf(f, "\nvoid f_%08X(alg_cpu *c_)\n{\n  (void)c_;\n  uint32_t tk_ = 0, tg_ = 0, ea_ = 0, v_ = 0, ex_ = 0, nx_ = 0, jr_ = 0; uint64_t ns_ = 0; uint8_t *pg_ = 0;\n"
-               "dispatch_:\n  if (c->pc == 0x%08Xu) goto L_%08X;\n  switch (c->pc) {\n", entry, entry, entry);
+    fprintf(f, "\nvoid f_%08X(alg_cpu *c_)\n{\n  (void)c_;\n  uint32_t tk_ = 0, tg_ = 0, ea_ = 0, v_ = 0, ex_ = 0, nx_ = 0, jr_ = 0; uint64_t ns_ = 0; uint8_t *pg_ = 0;\n", entry);
+    if (known != KNOWN_NONE)
+        fprintf(f, "dispatch_:\n  if (c->pc == 0x%08Xu) { if (rw_rt_g->known(c, %d, 0x%08Xu)) return; goto L_%08X; }\n  switch (c->pc) {\n",
+                entry, known, param, entry);
+    else
+        fprintf(f, "dispatch_:\n  if (c->pc == 0x%08Xu) goto L_%08X;\n  switch (c->pc) {\n", entry, entry);
     for (size_t k = 0; k < g->blocks.n; k++) {
-        fprintf(f, "  case 0x%08Xu: goto L_%08X;\n", g->blocks.v[k], g->blocks.v[k]);
+        if (resume != KNOWN_NONE && g->blocks.v[k] == entry + resume_off)   /* and resumed there */
+            fprintf(f, "  case 0x%08Xu: if (rw_rt_g->known(c, %d, 0x%08Xu)) return; goto L_%08X;\n",
+                    g->blocks.v[k], resume, param, g->blocks.v[k]);
+        else
+            fprintf(f, "  case 0x%08Xu: goto L_%08X;\n", g->blocks.v[k], g->blocks.v[k]);
         push(table_pc, g->blocks.v[k]);
         push(table_fn, fn_index);
     }
@@ -796,10 +805,9 @@ bool cg_generate(const alg_cpu *c, const cg_module *m, const char *out_dir, char
     g.words = m->text_size / 4;
     g.entry = calloc(g.words + 1, 1);
     g.cand = calloc(g.words + 1, 1);
-    g.extra = calloc(g.words + 1, 1);
     g.blk = calloc(g.words + 1, sizeof *g.blk);
     g.seen = calloc(g.words + 1, sizeof *g.seen);
-    if (!g.entry || !g.cand || !g.extra || !g.blk || !g.seen) { snprintf(msg, cap, "out of memory"); goto done; }
+    if (!g.entry || !g.cand || !g.blk || !g.seen) { snprintf(msg, cap, "out of memory"); goto done; }
     if (!fs_mkdirs(out_dir)) { snprintf(msg, cap, "can't create %.400s", out_dir); goto done; }
 
     /* the entries: given, then every call target, then plausible pointers, until nothing new */
@@ -835,12 +843,17 @@ bool cg_generate(const alg_cpu *c, const cg_module *m, const char *out_dir, char
         }
         if (!queue.n) break;
     }
-    /* the hints (codegen 7): one inside the code some function reaches is a block start of that
-       function; only one no function reaches becomes a function, and what it calls is found as above.
-       Made functions, each hint split the code it fell in, so a loop the interpreter had once entered
-       in the middle ran one instruction per function, back through alg_run each time, and each such
-       exit left the next instruction to the interpreter, the next run's hint (2026-12-09: the game's
-       byte copy at EU 0x089FFA3C, a function per instruction after a few runs). */
+    /* the hints: only one no function reaches becomes a function, and what it calls is found as
+       above. One inside the code some function reaches is left out (codegen 8): those are where a time
+       slice ended in the middle of a block (the interpreter runs the last few instructions of a slice,
+       and the next slice starts there), and every return point and branch target is a block start
+       already. Made functions (before codegen 7), each hint split the code it fell in, so a loop the
+       interpreter had once entered in the middle ran one instruction per function (the game's byte
+       copy at EU 0x089FFA3C); made block starts (codegen 7), they cut the game's hot loops into blocks
+       of one instruction after a few sessions, each with its own budget check (2026-12-10: the SHA-256
+       at USA 0x08A062F0, which the game runs as a battle starts, 6,603 block starts in one function;
+       the generated code ran about half as fast). A slice that ends inside a block now goes on in the
+       interpreter to the next block start, a few instructions. */
     {
         u32s seen = {0};
         size_t added = 0;
@@ -857,8 +870,7 @@ bool cg_generate(const alg_cpu *c, const cg_module *m, const char *out_dir, char
             for (size_t k = 0; k < m->nhints; k++) {
                 uint32_t h = m->hints[k];
                 if (!in_text(&g, h) || g.entry[widx(&g, h)]) continue;
-                if (covered[widx(&g, h)]) { g.extra[widx(&g, h)] = 1; continue; }
-                if (g.extra[widx(&g, h)]) continue;
+                if (covered[widx(&g, h)]) continue;
                 g.entry[widx(&g, h)] = 1;
                 push(&queue, h);
                 added++;
@@ -867,11 +879,11 @@ bool cg_generate(const alg_cpu *c, const cg_module *m, const char *out_dir, char
         free(covered);
         free(seen.v);
         if (!added || pass > 8) break;
-        /* new functions may make earlier hints covered: those were marked extra, which stays right */
+        /* new functions may cover earlier hints, which made functions all the same: harmless */
     }
     }
     for (uint32_t k = 0; k < g.words; k++)
-        if (g.entry[k]) { push(&funcs, m->text + 4 * k); g.extra[k] = 0; }
+        if (g.entry[k]) push(&funcs, m->text + 4 * k);
 
     /* the C: functions in files of per, then the main file with the table and the export */
     memset(&e, 0, sizeof e);
@@ -950,6 +962,6 @@ done:
         free(files);
     }
     free(queue.v); free(calls.v); free(ptrs.v); free(funcs.v); free(tpc.v); free(tfn.v);
-    free(g.entry); free(g.cand); free(g.extra); free(g.blk); free(g.seen); free(g.blocks.v); free(g.stack.v);
+    free(g.entry); free(g.cand); free(g.blk); free(g.seen); free(g.blocks.v); free(g.stack.v);
     return ok;
 }
