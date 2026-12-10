@@ -213,7 +213,8 @@ int game_window_run(const game_args *a)
     const char *launcher_cmd[5];
     const char *shot = getenv("RW_GAME_SHOT");
     uint64_t shot_at = env_u64("RW_GAME_SHOT_AT", 600), quit_at = env_u64("RW_GAME_QUIT_AT", 0);
-    uint64_t next, work_ns = 0, worst_ns = 0, turns = 0, late = 0;
+    uint64_t next, work_ns = 0, worst_ns = 0, turns = 0, late = 0, fps_at = 0, fps_frames = 0;
+    int fps_shown = -1;
     bool was_open = false;
     int rc = 0;
     ovh_config cfg;
@@ -344,6 +345,25 @@ int game_window_run(const game_args *a)
             }
         }
         ovh_present(frame(), G.fw, G.fh, G.smooth);
+        /* the game's frame rate in the title, once a second: the frames it showed
+           (sceDisplaySetFrameBuf), not the window's */
+        {
+            uint64_t now = SDL_GetTicksNS();
+            if (fps_at == 0 || open) {
+                fps_at = now;
+                fps_frames = G.p->frames;
+            } else if (now - fps_at >= 1000000000u) {
+                int fps = (int)((double)(G.p->frames - fps_frames) * 1e9 / (double)(now - fps_at) + 0.5);
+                if (fps != fps_shown) {
+                    char title[64];
+                    snprintf(title, sizeof title, "Red Wings - %d FPS", fps);
+                    SDL_SetWindowTitle((SDL_Window *)win_sdl_window(), title);
+                    fps_shown = fps;
+                }
+                fps_at = now;
+                fps_frames = G.p->frames;
+            }
+        }
         if (shot && G.p->vblanks == shot_at) win_capture_next(shot);
         if (shot && G.p->vblanks == shot_at + 1) {
             LOGI(SUB_LAUNCHER, "RW_GAME_SHOT: %s %s", shot, win_capture_ok() ? "saved" : "FAILED");

@@ -8,9 +8,11 @@
 #include <stddef.h>
 
 /* Zen Kaku Gothic New Bold; Zen Old Mincho SemiBold for a code point with RASTER_FONT_SERIF, Zen Kaku
-   Gothic New Regular with RASTER_FONT_PLAIN (the title menus' lines). */
+   Gothic New Regular with RASTER_FONT_PLAIN (the title menus' lines), Felipa ("script") with
+   RASTER_FONT_SCRIPT ("PRESS ANY BUTTON"). */
 static const uif_face *face(uint32_t cp)
 {
+    if (cp & RASTER_FONT_SCRIPT) return &uif_title_faces[UIF_SCRIPT_400];
     if (cp & RASTER_FONT_SERIF) return &uif_title_faces[UIF_SERIF_600];
     if (cp & RASTER_FONT_PLAIN) return &uif_title_faces[UIF_GOTHIC_400];
     return &uif_game_faces[UIF_GOTHIC_700];
@@ -48,7 +50,7 @@ static const uif_glyph *find(uint32_t cp)
     };
     const uif_face *f = face(cp);
     const uif_glyph *g;
-    cp &= ~(RASTER_FONT_SERIF | RASTER_FONT_PLAIN);
+    cp &= ~(RASTER_FONT_SERIF | RASTER_FONT_PLAIN | RASTER_FONT_SCRIPT);
     g = lookup(f, cp);
     for (size_t i = 0; !g && i < sizeof alias / sizeof alias[0]; i++)
         if (alias[i][0] == cp) g = lookup(f, alias[i][1]);
@@ -135,7 +137,8 @@ static void paint(void *user, uint32_t cp, float px, float xs, float ox, float o
 /* Text drawn from pictures of words rather than the font sheets, known by raster_words_hash of
    their pixels (DESIGN.md, "Word pictures"): the status screens' 32x16 English and French words
    side by side, the play time's three rows, and the title menus' 256x16 lines (USA and Japan; "~":
-   in the serif, as the game's English lines are; "^": in the plain gothic of its Japanese ones). */
+   in the serif, as the game's English lines are; "^": in the plain gothic of its Japanese ones; "*":
+   in the script). */
 static const char *words(void *user, uint64_t hash)
 {
     static const struct { uint64_t hash; const char *text; } known[] = {
@@ -143,6 +146,7 @@ static const char *words(void *user, uint64_t hash)
         {0xA06379853377D09Eull, "Lv|Niv"},
         {0xB5FC6C3E16DEA1ACull, "MP|PM"},
         {0x140659E8A442B638ull, "TIME/Time/Temps"},   /* 64x48: the Triangle menu's play time */
+        {0x03D3FE3A7C157414ull, "*PRESS ANY BUTTON"},   /* 512x24, every version */
         /* the collection's menu */
         {0x0F24010D2E363308ull, "~FINAL FANTASY IV"},
         {0xA30E7A41C8BC4D82ull, "~FINAL FANTASY IV -Interlude-"},

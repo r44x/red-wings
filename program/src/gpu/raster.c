@@ -2264,7 +2264,8 @@ uint64_t raster_words_hash(const uint8_t *px, int w, int h)
 static void words_build(raster *r, font_sheet *s, const uint8_t *px)
 {
     int w = s->w, h = s->h, ow = 2 * w, oh = 2 * h, ncol = 1, nrow = 1, ink_l = 0, edge_l = 255;
-    uint32_t serif = s->words[0] == '~' ? RASTER_FONT_SERIF : s->words[0] == '^' ? RASTER_FONT_PLAIN : 0;
+    uint32_t serif = s->words[0] == '~' ? RASTER_FONT_SERIF : s->words[0] == '^' ? RASTER_FONT_PLAIN :
+                     s->words[0] == '*' ? RASTER_FONT_SCRIPT : 0;
     uint8_t *lit = malloc((size_t)w * (size_t)h), *dark = malloc((size_t)w * (size_t)h);
     uint8_t *fill = malloc((size_t)ow * (size_t)oh), *edge = malloc((size_t)ow * (size_t)oh);
     const char *t;
@@ -2293,7 +2294,7 @@ static void words_build(raster *r, font_sheet *s, const uint8_t *px)
     for (int cell = 0; cell < nrow * ncol; cell++) {
         const char *end = t;
         int cw = w / ncol, chh = s->ih / nrow, x0 = (cell % ncol) * cw, y0 = (cell / ncol) * chh;
-        int a = cw, b = chh, c = -1, d = -1, n = 0, before = 0, after = 0, inked = 0, first = -1, last = -1;
+        int a = cw, b = chh, c = -1, d = -1, n = 0, before = 0, after = 0, inked = 0, first = -1, last = -1, darks = 0, reach;
         float lo = 1e9f, hi = -1e9f, inkw = 0, em, xs, pen, adv[48], bx0[48], bx1[48];
         uint32_t cps[48];
         bool ok = true, shadow, edged;
@@ -2309,6 +2310,7 @@ static void words_build(raster *r, font_sheet *s, const uint8_t *px)
         for (int y = 0; y < chh; y++)
             for (int x = 0; x < cw; x++) {
                 int i = (y0 + y) * w + x0 + x;
+                darks += dark[i];
                 if (lit[i] < 96) continue;
                 if (x < a) a = x;
                 if (y < b) b = y;
@@ -2321,6 +2323,11 @@ static void words_build(raster *r, font_sheet *s, const uint8_t *px)
         if (c < 0 || n == 0) continue;
         edged = (before + after) * 20 >= inked;
         shadow = before * 3 < after;
+        /* the edge's thickness, from the game's dark runs beside the letters: 1 pixel at 1x for an
+           outline, more for a glow, which then fades out */
+        reach = before + after > 0 ? (2 * darks + (before + after) / 2) / (before + after) : 2;
+        if (reach < 2 || shadow) reach = 2;
+        if (reach > 6) reach = 6;
         /* the font's ink from the first letter's left edge to the last's right, set by advances */
         for (int k = 0; k < n && ok; k++) {
             float fx0, fy0, fx1, fy1;
@@ -2348,16 +2355,19 @@ static void words_build(raster *r, font_sheet *s, const uint8_t *px)
             r->font->paint(r->font->user, cps[k], em, xs, pen, 2.0f * (float)(y0 + d + 1) + lo * em, fill, ow, oh);
             pen += adv[k] * em * xs;
         }
-        /* the edge: the letters grown by 2 pixels (1 at 1x), or moved 1 to 2 pixels down and right */
+        /* the edge: the letters grown by reach pixels (2 for 1 at 1x; a wider glow fades out), or
+           moved 1 to 2 pixels down and right */
         for (int y = 2 * y0; y < 2 * (y0 + chh); y++)
             for (int x = 2 * x0; x < 2 * (x0 + cw); x++) {
                 int m = 0;
-                for (int dy = -2; dy <= 2; dy++)
-                    for (int dx = -2; dx <= 2; dx++) {
-                        int yy = y - dy, xx = x - dx;
-                        if (!edged || (shadow ? (dx < 1 || dy < 1) : dx * dx + dy * dy > 5)) continue;
+                for (int dy = -reach; dy <= reach; dy++)
+                    for (int dx = -reach; dx <= reach; dx++) {
+                        int yy = y - dy, xx = x - dx, d2 = dx * dx + dy * dy, v;
+                        if (!edged || (shadow ? (dx < 1 || dy < 1 || dx > 2 || dy > 2) : d2 > reach * reach + 1)) continue;
                         if (yy < 2 * y0 || yy >= 2 * (y0 + chh) || xx < 2 * x0 || xx >= 2 * (x0 + cw)) continue;
-                        if (fill[yy * ow + xx] > m) m = fill[yy * ow + xx];
+                        v = fill[yy * ow + xx];
+                        if (reach > 2 && d2 > 4) v = v * (reach * reach + 1 - d2) / (reach * reach - 3);
+                        if (v > m) m = v;
                     }
                 edge[y * ow + x] = (uint8_t)m;
             }
@@ -2452,7 +2462,7 @@ static font_sheet *fonts_get(raster *r, const ctx *x, uint32_t addr)
         f = r->fonts = calloc(1, sizeof *f);
         if (!f) return NULL;
     }
-    if (x->tw != 512) return words_get(r, f, x, addr);
+    if (x->tw != 512 || x->th < 256) return words_get(r, f, x, addr);
     if (!f->table_tried) fonts_table(r, f);
     if (f->nchars == 0) return NULL;
     for (int i = 0; i < FONT_SHEETS; i++)
@@ -2501,7 +2511,7 @@ static void fonts_use(raster *r, const ctx *x, ctx *h)
     uint32_t addr = (r->reg[0xA0] & 0xFFFFF0u) | (r->reg[0xA8] & 0x0F0000u) << 8;
     font_sheet *s;
     if (x->tfmt != 4 || !x->tswz || x->tbw != x->tw) return;
-    if (!(x->tw == 512 && (x->th == 512 || x->th == 256)) && !(x->tw >= 32 && x->tw <= 256 && x->th >= 8 && x->th <= 64)) return;
+    if (!(x->tw == 512 && (x->th == 512 || x->th == 256)) && !(x->tw >= 32 && x->tw <= 512 && x->th >= 8 && x->th <= 64)) return;
     s = fonts_get(r, x, addr);
     if (!s) return;
     h->tbase = s->out;
