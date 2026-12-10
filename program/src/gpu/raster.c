@@ -126,7 +126,12 @@ static void hd_sync(raster *r, raster_hd *h, int x0, int y0, int x1, int y1)
     }
 }
 
-/* Marks x0..x1, y0..y1 (exclusive) as the text's (v 1) or not (0). */
+/* A mark: the display list that drew the text there, counted 1-255 (0: not the text's). A
+   see-through primitive over text from the same list (a fade drawn over the menu) is blended into
+   the text's 2x block too; over older text (a background redrawn under it) it takes the pixel back. */
+static uint8_t hd_gen(const raster *r) { return (uint8_t)(r->lists % 255u + 1u); }
+
+/* Marks x0..x1, y0..y1 (exclusive) as the text's (v, a list's mark) or not (0). */
 static void hd_mark(raster_hd *h, int x0, int y0, int x1, int y1, uint8_t v)
 {
     if (!v && !h->any) return;
@@ -139,15 +144,16 @@ static void hd_mark(raster_hd *h, int x0, int y0, int x1, int y1, uint8_t v)
     if (v) h->any = true;
 }
 
-/* x0..x1, y0..y1 (exclusive) owned by the text, on a drawing thread (h->any was set as it was queued). */
-static void hd_own(raster_hd *h, int x0, int y0, int x1, int y1)
+/* x0..x1, y0..y1 (exclusive) owned by the text of list mark v, on a drawing thread (h->any was set
+   as it was queued). */
+static void hd_own(raster_hd *h, int x0, int y0, int x1, int y1, uint8_t v)
 {
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
     if (x1 > h->w) x1 = h->w;
     if (y1 > h->rows) y1 = h->rows;
     if (x0 >= x1) return;
-    for (int y = y0; y < y1; y++) memset(h->own + (size_t)y * (size_t)h->w + (size_t)x0, 1, (size_t)(x1 - x0));
+    for (int y = y0; y < y1; y++) memset(h->own + (size_t)y * (size_t)h->w + (size_t)x0, v, (size_t)(x1 - x0));
 }
 
 /* The layer of the target at addr, or NULL. */
@@ -250,8 +256,10 @@ const uint8_t *raster_hd_frame(raster *r, uint32_t addr, int w, int bpp)
         h->any = false;
         return NULL;
     }
-    for (int y = 0; y < 272 && !owned; y++)
-        owned = memchr(h->own + (size_t)y * (size_t)h->w, 1, (size_t)cols) != NULL;
+    for (int y = 0; y < 272 && !owned; y++) {
+        const uint8_t *o = h->own + (size_t)y * (size_t)h->w;
+        for (int x = 0; x < cols && !owned; x++) owned = o[x] != 0;
+    }
     if (!owned) {   /* drawn over since */
         h->any = false;
         return NULL;
@@ -694,6 +702,8 @@ typedef struct {
     uint64_t npix;                    /* pixels written */
     uint8_t *own;                     /* drawing over a text layer: its mask (ownw x ownh), cleared where a pixel changes */
     int ownw, ownh;
+    uint8_t own_gen;                  /* this list's mark (hd_gen) */
+    uint8_t *own_px;                  /* the layer's 2x pixels, (2 ownw) x (2 ownh) in the target's format */
 } ctx;
 
 /* The first row at or after y that this context draws (bands of rows, see raster_flush). */
@@ -939,6 +949,49 @@ static void stencil_only(const ctx *x, uint8_t *fp, uint32_t dst, int op, int st
     if (x->fbbpp == 4) { fp[2] = (uint8_t)(pix >> 16); fp[3] = (uint8_t)(pix >> 24); }
 }
 
+/* The blending of colour col over dst (RGBA8), alpha left as col's: the GE's equation for the
+   context (b_*: fragment_k's shortcuts). */
+PIXEL_FN uint32_t blend_px(const ctx *x, const int *col, uint32_t dst, bool b_alpha, bool b_afix, bool b_fix, bool b_any)
+{
+    uint32_t out;
+    {
+        uint32_t src = (uint32_t)col[0] | (uint32_t)col[1] << 8 | (uint32_t)col[2] << 16 | (uint32_t)col[3] << 24;
+        if (b_alpha) {   /* the usual one: alpha, 1 - alpha, add */
+            int sa = col[3];
+            out = (uint32_t)col[3] << 24;
+            for (int i = 0; i < 3; i++)
+                out |= div255((uint32_t)(col[i] * sa + (int)(dst >> (8 * i) & 0xFF) * (255 - sa))) << (8 * i);
+        } else if (b_afix) {   /* alpha, FIX B, add: as the general case below computes it */
+            int sa = col[3];
+            out = (uint32_t)col[3] << 24;
+            for (int i = 0; i < 3; i++)
+                out |= (uint32_t)clamp255((col[i] * sa + (int)(dst >> (8 * i) & 0xFF) * (int)(x->bfb >> (8 * i) & 0xFF)) / 255) << (8 * i);
+        } else if (b_fix) {   /* FIX A, FIX B, add */
+            out = (uint32_t)col[3] << 24;
+            for (int i = 0; i < 3; i++)
+                out |= (uint32_t)clamp255((int)((uint32_t)(col[i] * (int)(x->bfa >> (8 * i) & 0xFF) + (int)(dst >> (8 * i) & 0xFF) * (int)(x->bfb >> (8 * i) & 0xFF)) / 255u)) << (8 * i);
+        } else if (b_any) {
+            out = (uint32_t)col[3] << 24;
+            for (int i = 0; i < 3; i++) {
+                int s = (int)(src >> (8 * i) & 0xFF), d = (int)(dst >> (8 * i) & 0xFF), o;
+                int fa = (int)blend_factor(x, x->bsrc, src, dst, true, i), fb = (int)blend_factor(x, x->bdst, src, dst, false, i);
+                switch (x->bop) {
+                case 0: o = (s * fa + d * fb) / 255; break;
+                case 1: o = (s * fa - d * fb) / 255; break;
+                case 2: o = (d * fb - s * fa) / 255; break;
+                case 3: o = s < d ? s : d; break;
+                case 4: o = s > d ? s : d; break;
+                default: o = s > d ? s - d : d - s; break;
+                }
+                out |= (uint32_t)clamp255(o) << (8 * i);
+            }
+        } else {
+            out = src;
+        }
+    }
+    return out;
+}
+
 /* One fragment: colour in (0-255), texture coordinates, depth, fog (256 none, 0 all fog colour);
    k as for texel_k. */
 PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, float u, float v, float z, int fg, unsigned k)
@@ -1023,41 +1076,7 @@ PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, f
         /* the framebuffer's pixel, read only once the tests passed and only when something uses it */
         if (x->need_dst) dst = from_fmt(fbbpp == 4 ? rd_u32(fp) : rd_u16(fp), fbfmt);
     }
-    {
-        uint32_t src = (uint32_t)col[0] | (uint32_t)col[1] << 8 | (uint32_t)col[2] << 16 | (uint32_t)col[3] << 24;
-        if (b_alpha) {   /* the usual one: alpha, 1 - alpha, add */
-            int sa = col[3];
-            out = (uint32_t)col[3] << 24;
-            for (int i = 0; i < 3; i++)
-                out |= div255((uint32_t)(col[i] * sa + (int)(dst >> (8 * i) & 0xFF) * (255 - sa))) << (8 * i);
-        } else if (b_afix) {   /* alpha, FIX B, add: as the general case below computes it */
-            int sa = col[3];
-            out = (uint32_t)col[3] << 24;
-            for (int i = 0; i < 3; i++)
-                out |= (uint32_t)clamp255((col[i] * sa + (int)(dst >> (8 * i) & 0xFF) * (int)(x->bfb >> (8 * i) & 0xFF)) / 255) << (8 * i);
-        } else if (b_fix) {   /* FIX A, FIX B, add */
-            out = (uint32_t)col[3] << 24;
-            for (int i = 0; i < 3; i++)
-                out |= (uint32_t)clamp255((int)((uint32_t)(col[i] * (int)(x->bfa >> (8 * i) & 0xFF) + (int)(dst >> (8 * i) & 0xFF) * (int)(x->bfb >> (8 * i) & 0xFF)) / 255u)) << (8 * i);
-        } else if (b_any) {
-            out = (uint32_t)col[3] << 24;
-            for (int i = 0; i < 3; i++) {
-                int s = (int)(src >> (8 * i) & 0xFF), d = (int)(dst >> (8 * i) & 0xFF), o;
-                int fa = (int)blend_factor(x, x->bsrc, src, dst, true, i), fb = (int)blend_factor(x, x->bdst, src, dst, false, i);
-                switch (x->bop) {
-                case 0: o = (s * fa + d * fb) / 255; break;
-                case 1: o = (s * fa - d * fb) / 255; break;
-                case 2: o = (d * fb - s * fa) / 255; break;
-                case 3: o = s < d ? s : d; break;
-                case 4: o = s > d ? s : d; break;
-                default: o = s > d ? s - d : d - s; break;
-                }
-                out |= (uint32_t)clamp255(o) << (8 * i);
-            }
-        } else {
-            out = src;
-        }
-    }
+    out = blend_px(x, col, dst, b_alpha, b_afix, b_fix, b_any);
     if (!hot && x->lop) out = logic_op(x->lopv, out, dst);
     /* The target's alpha is its stencil: with the test on it gets the stencil operation's result,
        with it off it keeps what it held (outside clear mode). The opening's scrolling text (stencil 1
@@ -1079,9 +1098,28 @@ write:
            alpha), or changes the pixel. A fully transparent texel blended in (a cursor's corners)
            leaves it, but a background redrawn under the text each frame takes it back even where
            the value comes out the same, or the 2x text's faint edges would pile up frame on frame */
-        if (x->own && py < x->ownh && px < x->ownw &&
-            (clear || !x->blend || col[3] != 0 || (fbbpp == 4 ? rd_u32(fp) != pix : rd_u16(fp) != (pix & 0xFFFFu))))
-            x->own[(size_t)py * (size_t)x->ownw + (size_t)px] = 0;
+        uint8_t *o = x->own && py < x->ownh && px < x->ownw ? x->own + (size_t)py * (size_t)x->ownw + (size_t)px : NULL;
+        if (o && *o && *o == x->own_gen && x->blend && !clear && !x->lop && x->own_px) {
+            /* blended over text this list drew (a fade over the menu): blended into its 2x block too,
+               which stays the text's */
+            for (int sy = 0; sy < 2; sy++)
+                for (int sx = 0; sx < 2; sx++) {
+                    uint8_t *q = x->own_px + (((size_t)py * 2 + (size_t)sy) * (size_t)x->ownw * 2 + (size_t)px * 2 + (size_t)sx) * (size_t)fbbpp;
+                    uint32_t d2 = from_fmt(fbbpp == 4 ? rd_u32(q) : rd_u16(q), fbfmt), o2 = blend_px(x, col, d2, b_alpha, b_afix, b_fix, b_any), p2;
+                    if (ste) o2 = (o2 & 0xFFFFFFu) | wa << 24;
+                    else if (fbfmt != 0) o2 = (o2 & 0xFFFFFFu) | (d2 & 0xFF000000u);
+                    if (masks) {
+                        o2 = (o2 & ~x->cmask) | (d2 & x->cmask);
+                        o2 = (o2 & 0xFFFFFFu) | (((o2 >> 24) & ~x->amaskw & 0xFF) | ((d2 >> 24) & x->amaskw)) << 24;
+                    }
+                    p2 = to_fmt(o2, fbfmt);
+                    q[0] = (uint8_t)p2;
+                    q[1] = (uint8_t)(p2 >> 8);
+                    if (fbbpp == 4) { q[2] = (uint8_t)(p2 >> 16); q[3] = (uint8_t)(p2 >> 24); }
+                }
+        } else if (o && (clear || !x->blend || col[3] != 0 || (fbbpp == 4 ? rd_u32(fp) != pix : rd_u16(fp) != (pix & 0xFFFFu)))) {
+            *o = 0;
+        }
         fp[0] = (uint8_t)pix;
         fp[1] = (uint8_t)(pix >> 8);
         if (fbbpp == 4) { fp[2] = (uint8_t)(pix >> 16); fp[3] = (uint8_t)(pix >> 24); }
@@ -2820,7 +2858,7 @@ static void run_jobs(raster_mt *mt, int band_i, int band_n, uint64_t *npix)
             case J_LINE: draw_line(&x, &j->v[0], &j->v[1]); break;
             default: draw_point(&x, &j->v[0]); break;
             }
-            hd_own(x.lay, j->bx0, y0, j->bx1, y1);
+            hd_own(x.lay, j->bx0, y0, j->bx1, y1, hd_gen(x.r));
             continue;
         }
         switch (j->kind) {
@@ -3389,7 +3427,7 @@ static void emit(emitter *e, int kind, const vtx *a, const vtx *b, const vtx *c)
             hd_sync(e->r, e->lay, x0, y0, x1, y1);
             draw_now(&nn, kind, &A, b ? &B : NULL, c ? &C : NULL);
             e->h->npix += nn.npix;
-            hd_mark(e->lay, x0, y0, x1, y1, 1);
+            hd_mark(e->lay, x0, y0, x1, y1, hd_gen(e->r));
         }
     }
     emit_one(e, kind, e->x, e->xi, a, b, c);
@@ -3537,7 +3575,7 @@ static void prim(raster *r, uint32_t arg)
         raster_hd *lay;
         ctx hx, *h = setup_hd(r, &x, &hx, &lay) ? &hx : NULL;
         emitter em;
-        if (lay && !h) { x.own = lay->own; x.ownw = lay->w; x.ownh = lay->rows; }
+        if (lay && !h) { x.own = lay->own; x.ownw = lay->w; x.ownh = lay->rows; x.own_gen = hd_gen(r); x.own_px = lay->px; }
         vtx first;
         memset(&first, 0, sizeof first);
         emit_begin(&em, r, &x, h, lay, self);
@@ -3762,7 +3800,7 @@ static void patch(raster *r, uint32_t arg, bool spline)
         raster_hd *lay;
         ctx hx, *h = setup_hd(r, &x, &hx, &lay) ? &hx : NULL;
         emitter em;
-        if (lay && !h) { x.own = lay->own; x.ownw = lay->w; x.ownh = lay->rows; }
+        if (lay && !h) { x.own = lay->own; x.ownw = lay->w; x.ownh = lay->rows; x.own_gen = hd_gen(r); x.own_px = lay->px; }
         emit_begin(&em, r, &x, h, lay, self);
         if (p->trace_hle)
             LOGD(SUB_MACHINE, "GE patch tex %d fmt %d %dx%d at 0x%06X tfx %d tcc %d blend %d 0x%03X fix %06X %06X atest %d ztest %d uv scale %.3f %.3f off %.3f %.3f colour0 %.0f %.0f %.0f %.0f",

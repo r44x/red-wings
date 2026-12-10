@@ -48,7 +48,7 @@ typedef struct {
     uint32_t addr;        /* the render target in VRAM: base, stride in pixels, bytes per pixel */
     int w, bpp, rows;     /* rows: how many the layer covers */
     uint8_t *px;          /* (w * 2) x (rows * 2) pixels, in the target's own format */
-    uint8_t *own;         /* w x rows: 1 where the 2x block is the text's */
+    uint8_t *own;         /* w x rows: where the 2x block is the text's, the display list that drew it (1-255), else 0 */
     bool any;             /* some pixel may be owned */
     uint64_t used;        /* for evicting the least recently drawn */
     bool drawn;           /* drawn since the last list ended */
