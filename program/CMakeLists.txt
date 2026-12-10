@@ -355,6 +355,9 @@ endif()
 install(FILES "${RW_SDL_DIR}/LICENSE.txt" DESTINATION licenses RENAME SDL3-zlib.txt)
 install(FILES "${RW_LIBS_DIR}/fonts/OFL-InterTight.txt" "${RW_LIBS_DIR}/fonts/OFL-SpaceGrotesk.txt"
               "${RW_LIBS_DIR}/fonts/OFL-JetBrainsMono.txt" DESTINATION licenses)
+# sharp text's fonts (game/game_font.c), always built in
+install(FILES "${RW_LIBS_DIR}/fonts/OFL-ZenKakuGothicNew.txt" "${RW_LIBS_DIR}/fonts/OFL-ZenOldMincho.txt"
+              "${RW_LIBS_DIR}/fonts/OFL-Felipa.txt" DESTINATION licenses)
 if(RW_UI_JAPANESE)
   install(FILES "${RW_LIBS_DIR}/fonts/OFL-NotoSansJP.txt" DESTINATION licenses)
 endif()

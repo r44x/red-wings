@@ -7,7 +7,8 @@ Play *Final Fantasy IV: The Complete Collection* natively on Windows and Linux. 
 ## Features
 
 - The collection as it shipped on the PSP, with its music, sound and movies
-- A window of any size, or full screen, with the PSP's picture drawn at its own 480 × 272 or at twice that for a sharper picture; at twice the size, the game's text (English, French and Japanese) is drawn again from a crisp font ("Sharp text", on by default)
+- A steady 60 frames a second in a window of any size, or full screen
+- Sharp text (on by default): the game's text, in English, French and Japanese, drawn again at twice the PSP's resolution from crisp fonts, through fades and menus alike
 - Keyboard and gamepads (Xbox, PlayStation, Switch Pro, Steam Deck and others), with rebinding
 - An in-game menu (**F1**) for video, audio, controls and saves
 - Saves work as on the PSP, kept in a folder you can back up
@@ -32,7 +33,7 @@ Other versions and other games are refused with a message saying why.
 
 ## Download
 
-Get the latest pre-release from the [Releases page](https://github.com/r44x/red-wings/releases): a zip for Windows (nothing to install; the portable zip keeps everything next to `rw.exe`), and an AppImage or a tarball for Linux. Red Wings also works with [RecompLauncher](https://recomplauncher.com), which installs, sets up and updates it for you: pick your disc and its decrypted `EBOOT.BIN`, then press Play.
+Get the latest release from the [Releases page](https://github.com/r44x/red-wings/releases): a zip for Windows (nothing to install; the portable zip keeps everything next to `rw.exe`), and an AppImage or a tarball for Linux. Red Wings also works with [RecompLauncher](https://recomplauncher.com), which installs, sets up and updates it for you: pick your disc and its decrypted `EBOOT.BIN`, then press Play.
 
 ## Play
 
@@ -59,6 +60,6 @@ Building, the command line and the code layout are in [program/docs/DEVELOPMENT.
 
 ## Licence
 
-Red Wings is MIT-licensed. It uses [SDL3](https://libsdl.org) (zlib) and [TinyCC](https://github.com/TinyCC/tinycc) (LGPL), the fonts Inter Tight, Space Grotesk, JetBrains Mono and Noto Sans JP (SIL Open Font License 1.1), and Kenney's Input Prompts (CC0). Details are in [DEVELOPMENT.md](program/docs/DEVELOPMENT.md#licences).
+Red Wings is MIT-licensed. It uses [SDL3](https://libsdl.org) (zlib) and [TinyCC](https://github.com/TinyCC/tinycc) (LGPL), the fonts Inter Tight, Space Grotesk, JetBrains Mono, Noto Sans JP, Zen Kaku Gothic New, Zen Old Mincho and Felipa (SIL Open Font License 1.1), and Kenney's Input Prompts (CC0). Details are in [DEVELOPMENT.md](program/docs/DEVELOPMENT.md#licences).
 
 Red Wings is an independent fan project. It is not affiliated with, endorsed by or sponsored by Square Enix or Sony. *Final Fantasy IV* is © Square Enix; PSP is a trademark of Sony Interactive Entertainment.
