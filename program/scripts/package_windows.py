@@ -46,6 +46,10 @@ def files(build):
             ('licenses/Fonts/OFL-InterTight.txt', os.path.join(ROOT, 'libs', 'fonts', 'OFL-InterTight.txt')),
             ('licenses/Fonts/OFL-SpaceGrotesk.txt', os.path.join(ROOT, 'libs', 'fonts', 'OFL-SpaceGrotesk.txt')),
             ('licenses/Fonts/OFL-JetBrainsMono.txt', os.path.join(ROOT, 'libs', 'fonts', 'OFL-JetBrainsMono.txt')),
+            ('licenses/Fonts/OFL-NotoSansJP.txt', os.path.join(ROOT, 'libs', 'fonts', 'OFL-NotoSansJP.txt')),
+            ('licenses/Fonts/OFL-ZenKakuGothicNew.txt', os.path.join(ROOT, 'libs', 'fonts', 'OFL-ZenKakuGothicNew.txt')),
+            ('licenses/Fonts/OFL-ZenOldMincho.txt', os.path.join(ROOT, 'libs', 'fonts', 'OFL-ZenOldMincho.txt')),
+            ('licenses/Fonts/OFL-Felipa.txt', os.path.join(ROOT, 'libs', 'fonts', 'OFL-Felipa.txt')),
             ('licenses/Kenney/License.txt', os.path.join(ROOT, 'libs', 'kenney', 'License.txt'))]
     for name, src in out:
         if not os.path.isfile(src):

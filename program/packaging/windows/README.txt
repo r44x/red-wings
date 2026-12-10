@@ -48,7 +48,9 @@ WHAT'S IN THIS FOLDER
     TinyCC        GNU LGPL 2.1 (rw-tcc.exe). Its source is the TinyCC project at
                   https://github.com/TinyCC/tinycc, commit @TCC_COMMIT@,
                   also linked from the Red Wings repository (libs/tinycc).
-    Fonts         Inter Tight, Space Grotesk, JetBrains Mono: SIL Open Font License 1.1
+    Fonts         Inter Tight, Space Grotesk, JetBrains Mono, Noto Sans JP (the menus),
+                  Zen Kaku Gothic New, Zen Old Mincho, Felipa (sharp text):
+                  SIL Open Font License 1.1
     Prompts       Kenney's Input Prompts: CC0
 - recomplauncher.json   setup and settings for RecompLauncher (recomplauncher.com)
 
