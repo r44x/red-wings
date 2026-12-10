@@ -1,16 +1,23 @@
 #include "game/game_font.h"
 
 #include "fonts/game_fonts.h"
+#include "fonts/game_fonts_title.h"
 #include "ui/ui_path.h"
 
 #include <math.h>
 #include <stddef.h>
 
-static const uif_face *face(void) { return &uif_game_faces[UIF_GOTHIC_700]; }
-
-static const uif_glyph *lookup(uint32_t cp)
+/* Zen Kaku Gothic New Bold; Zen Old Mincho SemiBold for a code point with RASTER_FONT_SERIF, Zen Kaku
+   Gothic New Regular with RASTER_FONT_PLAIN (the title menus' lines). */
+static const uif_face *face(uint32_t cp)
 {
-    const uif_face *f = face();
+    if (cp & RASTER_FONT_SERIF) return &uif_title_faces[UIF_SERIF_600];
+    if (cp & RASTER_FONT_PLAIN) return &uif_title_faces[UIF_GOTHIC_400];
+    return &uif_game_faces[UIF_GOTHIC_700];
+}
+
+static const uif_glyph *lookup(const uif_face *f, uint32_t cp)
+{
     int lo = 0, hi = f->nglyphs - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2;
@@ -39,16 +46,19 @@ static const uif_glyph *find(uint32_t cp)
         {0x2032, 0x0027},   /* ′ prime: ' */
         {0x2033, 0x0022},   /* ″ double prime: " */
     };
-    const uif_glyph *g = lookup(cp);
+    const uif_face *f = face(cp);
+    const uif_glyph *g;
+    cp &= ~(RASTER_FONT_SERIF | RASTER_FONT_PLAIN);
+    g = lookup(f, cp);
     for (size_t i = 0; !g && i < sizeof alias / sizeof alias[0]; i++)
-        if (alias[i][0] == cp) g = lookup(alias[i][1]);
+        if (alias[i][0] == cp) g = lookup(f, alias[i][1]);
     return g;
 }
 
 static bool box(void *user, uint32_t cp, float *x0, float *y0, float *x1, float *y1)
 {
     const uif_glyph *g = find(cp);
-    float em = (float)face()->upem;
+    float em = (float)face(cp)->upem;
     (void)user;
     if (!g || g->npts == 0) return false;
     *x0 = g->xmin / em;
@@ -58,12 +68,19 @@ static bool box(void *user, uint32_t cp, float *x0, float *y0, float *x1, float 
     return true;
 }
 
+static float advance(void *user, uint32_t cp)
+{
+    const uif_glyph *g = find(cp);
+    (void)user;
+    return g ? (float)g->advance / (float)face(cp)->upem : -1.0f;
+}
+
 /* The outline of cp at px pixels to the em, xs times as wide, its origin at (ox, oy) (y down), into
    mask (w x h coverage, raised to the max of both). The contour walk is ui_text.c's: quadratic
    segments with the implied on-curve midpoints. */
 static void paint(void *user, uint32_t cp, float px, float xs, float ox, float oy, uint8_t *mask, int w, int h)
 {
-    const uif_face *f = face();
+    const uif_face *f = face(cp);
     const uif_glyph *g = find(cp);
     float sx, sy = px / (float)f->upem;
     ui_path p;
@@ -115,14 +132,37 @@ static void paint(void *user, uint32_t cp, float px, float xs, float ox, float o
     ui_path_end(&p, mask, 1);
 }
 
-/* The status screens' labels: 32x16 pictures of an English word and its French one side by side
-   (the same in every version), known by raster_words_hash of their pixels. */
+/* Text drawn from pictures of words rather than the font sheets, known by raster_words_hash of
+   their pixels (DESIGN.md, "Word pictures"): the status screens' 32x16 English and French words
+   side by side, the play time's three rows, and the title menus' 256x16 lines (USA and Japan; "~":
+   in the serif, as the game's English lines are; "^": in the plain gothic of its Japanese ones). */
 static const char *words(void *user, uint64_t hash)
 {
     static const struct { uint64_t hash; const char *text; } known[] = {
         {0x572A827EBF1ACC80ull, "HP|PV"},
         {0xA06379853377D09Eull, "Lv|Niv"},
         {0xB5FC6C3E16DEA1ACull, "MP|PM"},
+        {0x140659E8A442B638ull, "TIME/Time/Temps"},   /* 64x48: the Triangle menu's play time */
+        /* the collection's menu */
+        {0x0F24010D2E363308ull, "~FINAL FANTASY IV"},
+        {0xA30E7A41C8BC4D82ull, "~FINAL FANTASY IV -Interlude-"},
+        {0x0614D8B2BE5F839Aull, "~FINAL FANTASY IV: THE AFTER YEARS"},
+        {0xD765E897EBE46988ull, "~FINAL FANTASY IV THE AFTER YEARS"},
+        {0xD527D696A3BE16ABull, "~Gallery Mode"},
+        {0x494722397B82DF1Cull, "~Music Selection"},
+        {0xA9B8E360EB7C3C49ull, "~Data Install"},
+        {0xA88D1E7B13950EB2ull, "^ギャラリー"},
+        {0x1E313442CD2A7CF1ull, "^BGM切り替え"},
+        {0x2F42974D579858BDull, "^データインストール"},
+        /* Final Fantasy IV's title menu */
+        {0x40FE89D19481742Cull, "~New Game"},
+        {0x1C57FBBB67371B2Aull, "~Load Game"},
+        {0xF7DBDC0D8A67459Cull, "~Bestiary"},
+        {0xD368A8A998CF993Aull, "~Back"},
+        {0x14FF7E4EF24F0B30ull, "^ニューゲーム"},
+        {0x34F2F7431BD8C686ull, "^ロードゲーム"},
+        {0xA6F4AC1F0F1B60CDull, "^モンスター図鑑"},
+        {0xADD13843EABE4603ull, "^戻る"},
     };
     (void)user;
     for (size_t i = 0; i < sizeof known / sizeof known[0]; i++)
@@ -132,6 +172,6 @@ static const char *words(void *user, uint64_t hash)
 
 const raster_font *game_font(void)
 {
-    static const raster_font font = {NULL, box, paint, words};
+    static const raster_font font = {NULL, box, paint, words, advance};
     return &font;
 }

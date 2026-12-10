@@ -17,12 +17,17 @@ typedef struct raster_fonts raster_fonts;
    when the font lacks it), and its outline at px pixels to the em, xs times as wide, its origin at
    (ox, oy) in a w x h coverage mask (y down), raised to the max of what is there. words: the text
    of a picture of words the game draws (a label such as "HP"), known by a hash of its pixels
-   (raster_words_hash): its words side by side, split by '|' ("HP|PV"), or NULL. */
+   (raster_words_hash): UTF-8, its words on a grid, columns split by '|' and rows by '/' ("HP|PV"),
+   a leading '~' for the serif face or '^' for the plain one; or NULL. advance: cp's advance in ems
+   (below 0: lacking). A code point with RASTER_FONT_SERIF or RASTER_FONT_PLAIN asks for that face. */
+#define RASTER_FONT_SERIF 0x01000000u
+#define RASTER_FONT_PLAIN 0x02000000u
 typedef struct {
     void *user;
     bool (*box)(void *user, uint32_t cp, float *x0, float *y0, float *x1, float *y1);
     void (*paint)(void *user, uint32_t cp, float px, float xs, float ox, float oy, uint8_t *mask, int w, int h);
     const char *(*words)(void *user, uint64_t hash);
+    float (*advance)(void *user, uint32_t cp);
 } raster_font;
 
 /* FNV-1a over a 4-bit picture's w x h pixels (as stored, swizzled), w and h. */
