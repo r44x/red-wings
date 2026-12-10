@@ -245,13 +245,14 @@ psp_run psp_run_steps(psp *p, uint64_t max_steps);
 void psp_report(const psp *p, psp_run why, FILE *out);
 /* The displayed frame as 8-bit RGBA, 480x272 (out: 480*272*4 bytes). False if no framebuffer. */
 bool psp_frame_rgba(const psp *p, uint8_t *out);
-/* Internal resolution: 1 (the PSP's) or 2 (the GE also draws everything at 960x544). */
-void psp_set_render_scale(psp *p, int scale);
-int psp_render_scale(const psp *p);
-/* Above 1x: the game's text drawn with this font (game/game_font.c; NULL: the game's own letters). */
+/* Sharp text: the game's text drawn again at 2x with this font (game/game_font.c; NULL: the game's
+   own letters only). */
 void psp_set_game_font(psp *p, const raster_font *font);
-/* The displayed frame at the internal resolution: (480 * scale) x (272 * scale) RGBA. Drawn at that
-   resolution when the GE drew it, else the 1x frame scaled up. */
+bool psp_game_font_on(const psp *p);
+/* The displayed frame at 2x with its sharp text, 960x544 RGBA; false when it shows none (then
+   psp_frame_rgba gives it, at 1x). */
+bool psp_frame_rgba_text(psp *p, uint8_t *out);
+/* The displayed frame at 960x544 RGBA: with its sharp text, else the 1x frame scaled up. */
 bool psp_frame_rgba_hd(psp *p, uint8_t *out);
 /* The message dialog's answer from the window (msg_waiting): 1 Yes / OK, 2 No. The dialog finishes
    at the game's next update. */

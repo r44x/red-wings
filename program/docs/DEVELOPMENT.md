@@ -51,7 +51,7 @@ rw --cli launcher-shot --demo psp --out x.png   # a picture of the launcher
 
 The F1 overlay is defined by `program/overlay.json` ([OVERLAY.md](OVERLAY.md)); the build checks it and writes RecompLauncher's settings from it. The launcher ([LAUNCHER.md](LAUNCHER.md)) gets its versions from `src/launcher/launcher_project.c`; `RW_LAUNCHER_DEMO=switch` (or `psp`, `saturn`, `recompiling`) opens it with the design boards' made-up versions. `overlay_demo.bat` opens a test window where F1 shows the overlay with the design's settings.
 
-On Windows, use `rw-cli.exe` for these, so the terminal shows the output. Versions are named by their title ID: `ULUS10560`, `ULES01521`, `NPJH50414`. Every option of `boot` (scripted input, tracing, sound to WAV, 2x) is in `rw --cli help`.
+On Windows, use `rw-cli.exe` for these, so the terminal shows the output. Versions are named by their title ID: `ULUS10560`, `ULES01521`, `NPJH50414`. Every option of `boot` (scripted input, tracing, sound to WAV, sharp text) is in `rw --cli help`.
 
 **Deep test.** `python program/scripts/deep_test.py` plays scripted routes on every version found in `games/` (title, new game, save, load, the Mist cave, Kaipo) and compares the screenshots with the accepted baseline; the report is `recompiled/deep-test/report.html`. Run it after any change that can affect the game.
 

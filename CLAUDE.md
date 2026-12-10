@@ -27,16 +27,16 @@ rw --cli manifest <dump>        file sizes, SHA-1 and first sectors as C, for sr
 rw --cli movie <dump> [name]    decodes the disc's movies as fast as it can: ms per frame and a checksum of
                                 the pictures (a decoder change must leave every checksum as it was)
 rw --cli boot <ver|elf> [n] [--vblanks v] [--shots s] [--shot-from f] [--input a-b:MASK,...]
-                                [--trace-hle] [--trace-from v] [--draw-from v] [--watch addr] [--wav f] [--scale 2] [--skip-movies] [--game-font]
+                                [--trace-hle] [--trace-from v] [--draw-from v] [--watch addr] [--wav f] [--skip-movies] [--game-font]
                                 runs the game headless (a title ID: ULUS10560, ULES01521, NPJH50414; or an ELF path) for n
                                 instructions or v vblanks; screenshots to <data>/shots, buttons held
                                 over vblank ranges (a-b:MASK/P[/H]: pressed H of every P vblanks); --draw-from: draw
                                 nothing before vblank v (5x faster); --watch: 16 bytes of guest memory with each
                                 screenshot (Cecil's tile: 08C4F5F8 on USA); prints why it stopped, threads, registers
-                                --wav: the sound as a WAV and how much of it isn't silent; --scale 2: the GE also
-                                draws at 960x544 and the screenshots are 2x; --skip-movies: every movie ends as it
-                                starts (the deep test's routes use it; `title` plays the intro movie); --game-font: with --scale 2, the text
-                                drawn with the new font (DESIGN.md, "Text at 2x drawn from a new font")
+                                --wav: the sound as a WAV and how much of it isn't silent; --skip-movies: every movie
+                                ends as it starts (the deep test's routes use it; `title` plays the intro movie); --game-font:
+                                sharp text, the text drawn again at 2x with the new fonts and the screenshots 960x544
+                                (DESIGN.md, "Internal resolution" and "Text at 2x drawn from a new font")
                                 [--dump-ram] [--free a[&m],!b...@v[-w]] [--busy-input MASK/P] [--idle a[&m],!b...]
                                 [--settle n] [--walker tile,step/MASK] [--walk t:U137,R106,W60,...]
                                 [--hold a[&m],...:MASK/N@t]

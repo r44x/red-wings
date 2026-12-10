@@ -1,9 +1,9 @@
 {
-  "header": {"initials": "RW", "game": "Final Fantasy IV: The Complete Collection", "title": "Red Wings", "pauses": true},
+  "header": {"initials": "PSP", "game": "Final Fantasy IV: The Complete Collection", "title": "Red Wings", "pauses": true},
   "players": {"max": 1, "per_player_prompts": false},
   "about": {
     "version": "",
-    "licences": "Red-Wings (MIT), SDL3 (zlib), TinyCC (LGPL), Inter Tight, Space Grotesk, JetBrains Mono and Noto Sans JP (OFL), Kenney Input Prompts (CC0).",
+    "licences": "Red-Wings (MIT), SDL3 (zlib), TinyCC (LGPL), Inter Tight, Space Grotesk, JetBrains Mono, Noto Sans JP, Zen Kaku Gothic New, Zen Old Mincho and Felipa (OFL), Kenney Input Prompts (CC0).",
     "disclaimer": "Red-Wings is an independent fan project. It is not affiliated with, endorsed by or sponsored by Square Enix or Sony. All trademarks belong to their owners."
   },
   "launcher": {"console": "Sony PSP", "facts": ["product_code", "format", "version", "native_code"], "actions": []},
@@ -11,22 +11,19 @@
     "video": [
       {"builtin": "window_mode"},
       {"builtin": "resolution"},
+      {"builtin": "picture_shape", "id": "aspect", "help": "The PSP's own shape (30:17, within 1% of 16:9), or stretched to 16:9.",
+       "choices": [{"label": "Original (PSP ratio)", "value": "fit"}, {"label": "Stretch (16:9)", "value": "fill"}]},
       {"builtin": "vsync"},
-      {"type": "segmented", "id": "render_scale", "label": "Internal resolution", "ini": "video_render_scale", "default": "1",
-       "help": "1x draws at the PSP's own 480 x 272. 2x draws everything at 960 x 544: sharper, and about twice the work.",
-       "choices": [{"label": "1x", "value": "1"}, {"label": "2x", "value": "2"}]},
       {"type": "toggle", "id": "game_font", "label": "Sharp text", "ini": "video_game_font", "default": "1",
-       "help": "At 2x, draws the game's text with a new high-resolution font (Zen Kaku Gothic New) instead of doubled pixels. The same layout and line breaks."},
-      {"builtin": "picture_shape", "id": "aspect", "help": "Keep the PSP's shape (30:17, within 1% of 16:9), or fill the whole window."},
-      {"type": "toggle", "id": "smooth", "label": "Smooth scaling", "ini": "video_smooth", "default": "1", "live": true,
-       "help": "Blends pixels as the picture is scaled up. Off keeps them sharp but uneven in size."}
+       "help": "Draws the game's text with new high-resolution fonts instead of the PSP's pixels. The same layout and line breaks."}
     ],
     "audio": [
       {"builtin": "master_volume"}
     ],
     "controls": [
       {"builtin": "input_device"},
-      {"builtin": "button_prompts"},
+      {"builtin": "button_prompts", "default": "playstation", "disabled": true,
+       "help": "PlayStation, as the game shows its own buttons."},
       {"type": "binding", "id": "up", "label": "Up", "key": "Up", "pad": "dpad_up"},
       {"type": "binding", "id": "down", "label": "Down", "key": "Down", "pad": "dpad_down"},
       {"type": "binding", "id": "left", "label": "Left", "key": "Left", "pad": "dpad_left"},

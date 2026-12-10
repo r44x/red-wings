@@ -47,9 +47,7 @@ static const uint32_t ctrl_bits[INPUT_KEYS] = {0x0010, 0x0040, 0x0080, 0x0020, 0
 
 typedef struct {
     psp *p;
-    int scale;                 /* the internal resolution asked for (applied between vblanks) */
-    bool smooth;
-    bool game_font;            /* at 2x, the text drawn with the new font (video_game_font) */
+    bool game_font;            /* sharp text: the game's text drawn again at 2x with the new fonts (video_game_font) */
     uint8_t *frame;            /* 960 x 544 RGBA at most */
     int fw, fh;
 } game;
@@ -80,9 +78,7 @@ static void configure_input(void)
 static void apply(void *user, const char *key, const char *value)
 {
     (void)user;
-    if (strcmp(key, "video_render_scale") == 0) G.scale = strcmp(value, "2") == 0 ? 2 : 1;
-    else if (strcmp(key, "video_smooth") == 0) G.smooth = strcmp(value, "0") != 0;
-    else if (strcmp(key, "video_game_font") == 0) G.game_font = strcmp(value, "0") != 0;
+    if (strcmp(key, "video_game_font") == 0) G.game_font = strcmp(value, "0") != 0;
 }
 
 static uint8_t *read_all(const char *path, size_t *n)
@@ -153,13 +149,13 @@ static void report_stop(psp_run why)
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Red Wings", text, (SDL_Window *)win_sdl_window());
 }
 
-/* The displayed frame at the internal resolution; NULL before the game shows one. */
+/* The displayed frame: at 2x while it shows sharp text, else at 1x; NULL before the game shows one. */
 static const uint8_t *frame(void)
 {
-    int s = psp_render_scale(G.p);
-    G.fw = 480 * s;
-    G.fh = 272 * s;
-    if (s == 2 ? psp_frame_rgba_hd(G.p, G.frame) : psp_frame_rgba(G.p, G.frame)) return G.frame;
+    bool text = psp_frame_rgba_text(G.p, G.frame);
+    G.fw = text ? 960 : 480;
+    G.fh = text ? 544 : 272;
+    if (text || psp_frame_rgba(G.p, G.frame)) return G.frame;
     return NULL;
 }
 
@@ -278,14 +274,12 @@ int game_window_run(const game_args *a)
         return 1;
     }
     win_set_event_hook(ovh_event);
-    G.scale = strcmp(setting("video_render_scale"), "2") == 0 ? 2 : 1;
-    G.smooth = strcmp(setting("video_smooth"), "0") != 0;
     G.game_font = strcmp(setting("video_game_font"), "0") != 0;
     configure_input();
-    psp_set_render_scale(G.p, G.scale);
+    psp_set_game_font(G.p, G.game_font ? game_font() : NULL);
     G.p->msg_window = true;   /* the PSP's messages wait for the player (message_page) */
     G.p->slow_ns = env_u64("RW_SLOW_MS", 25) * 1000000u;   /* the log names each vblank that took longer, and why */
-    LOGI(SUB_LAUNCHER, "playing %s at %dx", a->title_id, G.scale);
+    LOGI(SUB_LAUNCHER, "playing %s, sharp text %s", a->title_id, G.game_font ? "on" : "off");
 
     next = SDL_GetTicksNS();
     while (win_pump() && ovh_request() != OVH_QUIT) {
@@ -321,8 +315,7 @@ int game_window_run(const game_args *a)
                 G.p->lx = (uint8_t)(x < 1 ? 1 : x);
                 G.p->ly = (uint8_t)(y < 1 ? 1 : y);
             }
-            if (psp_render_scale(G.p) != G.scale) psp_set_render_scale(G.p, G.scale);
-            psp_set_game_font(G.p, G.game_font ? game_font() : NULL);
+            if (psp_game_font_on(G.p) != G.game_font) psp_set_game_font(G.p, G.game_font ? game_font() : NULL);
             {
                 int n = G.p->vblanks < G.p->savedata_until ? FAST_SAVEDATA : 1;
                 for (int k = 0; k < n; k++) {
@@ -338,13 +331,13 @@ int game_window_run(const game_args *a)
             if (dt > worst_ns) worst_ns = dt;
             turns++;
             if (why != PSP_RUN_LIMIT) {
-                ovh_present(frame(), G.fw, G.fh, G.smooth);
+                ovh_present(frame(), G.fw, G.fh, false);
                 report_stop(why);
                 rc = 3;
                 break;
             }
         }
-        ovh_present(frame(), G.fw, G.fh, G.smooth);
+        ovh_present(frame(), G.fw, G.fh, false);
         /* the game's frame rate in the title, once a second: the frames it showed
            (sceDisplaySetFrameBuf), not the window's */
         {
@@ -389,9 +382,9 @@ int game_window_run(const game_args *a)
     }
 
     if (turns)
-        LOGI(SUB_LAUNCHER, "%llu vblanks at %dx: %.2f ms of work a vblank on average, %.2f ms at worst (a vblank is 16.68 ms); "
+        LOGI(SUB_LAUNCHER, "%llu vblanks: %.2f ms of work a vblank on average, %.2f ms at worst (a vblank is 16.68 ms); "
              "%llu times far behind",
-             (unsigned long long)turns, G.scale, (double)work_ns / (double)turns / 1e6, (double)worst_ns / 1e6,
+             (unsigned long long)turns, (double)work_ns / (double)turns / 1e6, (double)worst_ns / 1e6,
              (unsigned long long)late);
     if (G.p->cpu->native && rdir[0]) {
         int learned = recomp_save_hints(rdir);

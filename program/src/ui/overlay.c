@@ -82,6 +82,7 @@ const char *ov_row_value(const overlay *o, const ov_row *r, int player, int col)
 {
     char key[96];
     int i;
+    if (r->disabled) return row_default(r, player, col);   /* whatever the ini says */
     ov_row_key(o, r, player, col, key, sizeof key);
     if ((i = find_pending(o, key)) >= 0) return o->pending[i].val;
     return config_get(o->cfg, key, row_default(r, player, col));
@@ -93,8 +94,9 @@ const char *overlay_value(const overlay *o, const char *key)
     const ov_row *r;
     const char *v;
     if (i >= 0) return o->pending[i].val;
-    if ((v = config_get(o->cfg, key, NULL)) != NULL) return v;
-    if ((r = ov_def_find_ini(o->def, key, &player)) == NULL) return "";
+    r = ov_def_find_ini(o->def, key, &player);
+    if ((!r || !r->disabled) && (v = config_get(o->cfg, key, NULL)) != NULL) return v;
+    if (!r) return "";
     {
         /* player is 1-based here (0: not a per-player key) */
         const char *rest = strchr(key, '_');
@@ -252,8 +254,8 @@ const ov_row *ov_vis_row(const overlay *o, int i)
 bool ov_vis_disabled(const overlay *o, int i)
 {
     const ov_row *r = ov_vis_row(o, i);
-    return r && strcmp(r->source, "prompt_families") == 0 && r->per_player && o->player > 0 &&
-           !o->def->per_player_prompts;
+    return r && (r->disabled || (strcmp(r->source, "prompt_families") == 0 && r->per_player && o->player > 0 &&
+                                 !o->def->per_player_prompts));
 }
 
 bool ov_vis_focusable(const overlay *o, int i)

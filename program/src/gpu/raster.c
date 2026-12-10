@@ -64,7 +64,10 @@ void raster_init(raster *r, psp *p)
 static void hd_free(raster *r)
 {
     raster_flush(r);
-    for (int i = 0; i < RASTER_HD_SURFS; i++) free(r->hd[i].px);
+    for (int i = 0; i < RASTER_HD_SURFS; i++) {
+        free(r->hd[i].px);
+        free(r->hd[i].own);
+    }
     memset(r->hd, 0, sizeof r->hd);
 }
 
@@ -78,19 +81,21 @@ void raster_free(raster *r)
     fonts_free(r);
 }
 
-void raster_set_scale(raster *r, int scale)
+void raster_set_font(raster *r, const raster_font *font)
 {
-    scale = scale < 1 ? 1 : scale > 2 ? 2 : scale;
+    int scale = font ? 2 : 1;
     if (scale != r->scale) hd_free(r);
     r->scale = scale;
+    r->font = font;
 }
 
-/* ---- the shadows of the render targets at the internal resolution ---- */
+/* ---- the 2x text layers of the render targets (sharp text, see raster.h) ---- */
 
-/* Copies a rectangle of the 1x target into its shadow, each pixel as a scale x scale block. */
-static void hd_upscale(raster *r, raster_hd *h, int x0, int y0, int x1, int y1)
+/* The 1x pixels in x0..x1, y0..y1 (exclusive) the text doesn't own, copied into the layer, each as
+   a 2 x 2 block. */
+static void hd_sync(raster *r, raster_hd *h, int x0, int y0, int x1, int y1)
 {
-    int s = r->scale, hw = h->w * s;
+    size_t hw = (size_t)h->w * 2;
     const uint8_t *src = psp_ptr(r->p, h->addr, (uint32_t)(h->w * h->rows * h->bpp));
     if (!src) return;
     if (x0 < 0) x0 = 0;
@@ -98,39 +103,53 @@ static void hd_upscale(raster *r, raster_hd *h, int x0, int y0, int x1, int y1)
     if (x1 > h->w) x1 = h->w;
     if (y1 > h->rows) y1 = h->rows;
     for (int y = y0; y < y1; y++) {
-        for (int x = x0; x < x1; x++) {
-            const uint8_t *sp = src + ((size_t)y * (size_t)h->w + (size_t)x) * (size_t)h->bpp;
-            for (int dy = 0; dy < s; dy++) {
-                uint8_t *dp = h->px + (((size_t)(y * s + dy)) * (size_t)hw + (size_t)(x * s)) * (size_t)h->bpp;
-                for (int dx = 0; dx < s; dx++) memcpy(dp + (size_t)dx * (size_t)h->bpp, sp, (size_t)h->bpp);
+        const uint8_t *own = h->own + (size_t)y * (size_t)h->w;
+        const uint8_t *sp = src + (size_t)y * (size_t)h->w * (size_t)h->bpp;
+        uint8_t *d0 = h->px + (size_t)y * 2 * hw * (size_t)h->bpp, *d1 = d0 + hw * (size_t)h->bpp;
+        if (h->bpp == 4) {
+            for (int x = x0; x < x1; x++) {
+                uint32_t v;
+                if (own[x]) continue;
+                memcpy(&v, sp + (size_t)x * 4, 4);
+                memcpy(d0 + (size_t)x * 8, &v, 4); memcpy(d0 + (size_t)x * 8 + 4, &v, 4);
+                memcpy(d1 + (size_t)x * 8, &v, 4); memcpy(d1 + (size_t)x * 8 + 4, &v, 4);
+            }
+        } else {
+            for (int x = x0; x < x1; x++) {
+                uint16_t v;
+                if (own[x]) continue;
+                memcpy(&v, sp + (size_t)x * 2, 2);
+                memcpy(d0 + (size_t)x * 4, &v, 2); memcpy(d0 + (size_t)x * 4 + 2, &v, 2);
+                memcpy(d1 + (size_t)x * 4, &v, 2); memcpy(d1 + (size_t)x * 4 + 2, &v, 2);
             }
         }
     }
 }
 
-/* The rows hd_get gives a shadow of target addr. */
-static int hd_rows(uint32_t addr, int w, int bpp, int rows)
+/* Marks x0..x1, y0..y1 (exclusive) as the text's (v 1) or not (0). */
+static void hd_mark(raster_hd *h, int x0, int y0, int x1, int y1, uint8_t v)
 {
-    uint32_t avail = PSP_VRAM_BASE + 0x200000u > addr ? (PSP_VRAM_BASE + 0x200000u - addr) / (uint32_t)(w * bpp) : 0;
-    if (rows < 272) rows = 272;
-    if (rows > 512) rows = 512;
-    if ((uint32_t)rows > avail) rows = (int)avail;
-    return rows;
+    if (!v && !h->any) return;
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > h->w) x1 = h->w;
+    if (y1 > h->rows) y1 = h->rows;
+    if (x0 >= x1) return;
+    for (int y = y0; y < y1; y++) memset(h->own + (size_t)y * (size_t)h->w + (size_t)x0, v, (size_t)(x1 - x0));
+    if (v) h->any = true;
 }
 
-/* Whether hd_get would find the shadow as it is (not make, grow or evict one). */
-static bool hd_ready(const raster *r, uint32_t addr, int w, int bpp, int rows)
+/* The layer of the target at addr, or NULL. */
+static raster_hd *hd_find(raster *r, uint32_t addr, int w, int bpp)
 {
-    if (addr < PSP_VRAM_BASE || hd_rows(addr, w, bpp, rows) <= 0) return true;   /* (no shadow at all) */
-    rows = hd_rows(addr, w, bpp, rows);
     for (int i = 0; i < RASTER_HD_SURFS; i++) {
-        const raster_hd *c = &r->hd[i];
-        if (c->px && c->addr == addr && c->w == w && c->bpp == bpp) return c->rows >= rows;
+        raster_hd *c = &r->hd[i];
+        if (c->px && c->addr == addr && c->w == w && c->bpp == bpp) return c;
     }
-    return false;
+    return NULL;
 }
 
-/* The shadow of the target at addr, made (from what VRAM holds) when there is none. */
+/* The layer of the target at addr, made (owning nothing) when there is none. */
 static raster_hd *hd_get(raster *r, uint32_t addr, int w, int bpp, int rows)
 {
     raster_hd *h = NULL, *lru = &r->hd[0];
@@ -145,23 +164,32 @@ static raster_hd *hd_get(raster *r, uint32_t addr, int w, int bpp, int rows)
         if (!c->px || (lru->px && c->used < lru->used)) lru = c;
     }
     if (h && h->rows < rows) {   /* drawn lower than before: grow */
-        uint8_t *np = realloc(h->px, (size_t)w * (size_t)rows * (size_t)(r->scale * r->scale * bpp));
-        int old = h->rows;
+        uint8_t *np = realloc(h->px, (size_t)w * (size_t)rows * (size_t)(4 * bpp));
+        uint8_t *no;
         if (!np) return NULL;
         h->px = np;
+        no = realloc(h->own, (size_t)w * (size_t)rows);
+        if (!no) return NULL;
+        h->own = no;
+        memset(h->own + (size_t)w * (size_t)h->rows, 0, (size_t)w * (size_t)(rows - h->rows));
         h->rows = rows;
-        hd_upscale(r, h, 0, old, w, rows);
     }
     if (!h) {
         free(lru->px);
+        free(lru->own);
         memset(lru, 0, sizeof *lru);
-        lru->px = malloc((size_t)w * (size_t)rows * (size_t)(r->scale * r->scale * bpp));
-        if (!lru->px) return NULL;
+        lru->px = malloc((size_t)w * (size_t)rows * (size_t)(4 * bpp));
+        lru->own = calloc((size_t)w * (size_t)rows, 1);
+        if (!lru->px || !lru->own) {
+            free(lru->px);
+            free(lru->own);
+            memset(lru, 0, sizeof *lru);
+            return NULL;
+        }
         lru->addr = addr;
         lru->w = w;
         lru->bpp = bpp;
         lru->rows = rows;
-        hd_upscale(r, lru, 0, 0, w, rows);
         h = lru;
     }
     h->used = ++r->hd_tick;
@@ -192,7 +220,7 @@ void raster_lists_done(raster *r)
     r->lists++;
     for (int i = 0; i < RASTER_HD_SURFS; i++) {
         raster_hd *h = &r->hd[i];
-        if (!h->px || !h->drawn) continue;
+        if (!h->px || !h->drawn || !h->any) continue;
         h->hash = hd_hash(r, h);
         h->hash_ok = true;
         h->drawn = false;
@@ -201,14 +229,24 @@ void raster_lists_done(raster *r)
 
 const uint8_t *raster_hd_frame(raster *r, uint32_t addr, int w, int bpp)
 {
+    raster_hd *h;
+    int cols = w < 480 ? w : 480;
+    bool owned = false;
     raster_flush(r);
-    if (r->scale < 2) return NULL;
-    for (int i = 0; i < RASTER_HD_SURFS; i++) {
-        raster_hd *h = &r->hd[i];
-        if (h->px && h->addr == addr && h->w == w && h->bpp == bpp && h->rows >= 272)
-            return h->hash_ok && hd_hash(r, h) == h->hash ? h->px : NULL;
+    if (r->scale < 2 || (h = hd_find(r, addr, w, bpp)) == NULL || !h->any || h->rows < 272) return NULL;
+    if (!h->hash_ok || hd_hash(r, h) != h->hash) {   /* the CPU drew since: the text is gone */
+        memset(h->own, 0, (size_t)h->w * (size_t)h->rows);
+        h->any = false;
+        return NULL;
     }
-    return NULL;
+    for (int y = 0; y < 272 && !owned; y++)
+        owned = memchr(h->own + (size_t)y * (size_t)h->w, 1, (size_t)cols) != NULL;
+    if (!owned) {   /* drawn over since */
+        h->any = false;
+        return NULL;
+    }
+    hd_sync(r, h, 0, 0, cols, 272);
+    return h->px;
 }
 
 /* ---- colours: RGBA8 as uint32_t, R in the low byte (the GE's and the framebuffer's order) ---- */
@@ -641,6 +679,8 @@ typedef struct {
     int snap;                         /* queued: which palette copy (-1: none) */
     int band_n, band_i;               /* drawing only rows (y >> BAND_SHIFT) % band_n == band_i */
     uint64_t npix;                    /* pixels written */
+    uint8_t *own;                     /* drawing over a text layer: its mask (ownw x ownh), cleared where a pixel changes */
+    int ownw, ownh;
 } ctx;
 
 /* The first row at or after y that this context draws (bands of rows, see raster_flush). */
@@ -1022,6 +1062,8 @@ PIXEL_FN void fragment_k(ctx *x, int px, int py, const int *in, const int *sp, f
 write:
     {
         uint32_t pix = to_fmt(out, fbfmt);
+        if (x->own && py < x->ownh && px < x->ownw && (fbbpp == 4 ? rd_u32(fp) != pix : rd_u16(fp) != (pix & 0xFFFFu)))
+            x->own[(size_t)py * (size_t)x->ownw + (size_t)px] = 0;   /* the text there is drawn over */
         fp[0] = (uint8_t)pix;
         fp[1] = (uint8_t)(pix >> 8);
         if (fbbpp == 4) { fp[2] = (uint8_t)(pix >> 16); fp[3] = (uint8_t)(pix >> 24); }
@@ -1067,6 +1109,14 @@ static bool plain_copy(const ctx *x)
            !x->fog && !x->ctest && !x->lop;
 }
 
+/* A row of pixels ix0..ix1 drawn over a text layer, every one of them. */
+static void own_clear(const ctx *x, int py, int ix0, int ix1)
+{
+    if (!x->own || py >= x->ownh || ix0 >= x->ownw || ix1 < ix0) return;
+    if (ix1 >= x->ownw) ix1 = x->ownw - 1;
+    memset(x->own + (size_t)py * (size_t)x->ownw + (size_t)ix0, 0, (size_t)(ix1 - ix0 + 1));
+}
+
 static void sprite_copy(ctx *x, const int *col, int ix0, int ix1, int iy0, int iy1, float x0, float y0, float u0,
                         float v0, float du, float dv)
 {
@@ -1075,6 +1125,7 @@ static void sprite_copy(ctx *x, const int *col, int ix0, int ix1, int iy0, int i
         float v = v0 + ((float)py + 0.5f - y0) * dv;
         const uint8_t *trow = x->tbase + (size_t)wrap(ifloor(v), x->th, x->clamp_v) * x->tstride;
         uint8_t *fp = x->fb + ((size_t)py * (size_t)x->fbw + (size_t)ix0) * 4;
+        own_clear(x, py, ix0, ix1);
         for (int px = ix0; px <= ix1; px++, fp += 4) {
             int tx = wrap(ifloor(u0 + ((float)px + 0.5f - x0) * du), x->tw, x->clamp_u);
             uint32_t t = rd_u32(trow + (size_t)tx * 4), out;
@@ -1349,6 +1400,7 @@ static void draw_sprite(ctx *x, const vtx *a, const vtx *b)
         for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
             uint8_t *fp = x->fb + ((size_t)py * (size_t)x->fbw + (size_t)ix0) * (size_t)x->fbbpp;
             uint8_t *zp = (x->clear_flags & 4) && x->zb ? x->zb + ((size_t)py * (size_t)x->zbw + (size_t)ix0) * 2 : NULL;
+            if (x->clear_flags & 1) own_clear(x, py, ix0, ix1);
             for (int px = ix0; px <= ix1; px++, fp += x->fbbpp) {
                 uint32_t p = pix;
                 if (keep) p = to_fmt((from_fmt(x->fbbpp == 4 ? rd_u32(fp) : rd_u16(fp), x->fbfmt) & keep) | src, x->fbfmt);
@@ -2505,52 +2557,63 @@ static font_sheet *fonts_get(raster *r, const ctx *x, uint32_t addr)
     return s;
 }
 
-/* The 2x pass of a primitive textured with a font sheet reads the copy drawn with r->font. */
-static void fonts_use(raster *r, const ctx *x, ctx *h)
+/* A primitive textured with a font sheet or a picture of words: its 2x pass (h) reads the copy drawn
+   with r->font. False for any other primitive. */
+static bool fonts_use(raster *r, const ctx *x, ctx *h)
 {
     uint32_t addr = (r->reg[0xA0] & 0xFFFFF0u) | (r->reg[0xA8] & 0x0F0000u) << 8;
     font_sheet *s;
-    if (x->tfmt != 4 || !x->tswz || x->tbw != x->tw) return;
-    if (!(x->tw == 512 && (x->th == 512 || x->th == 256)) && !(x->tw >= 32 && x->tw <= 512 && x->th >= 8 && x->th <= 64)) return;
+    if (x->tfmt != 4 || !x->tswz || x->tbw != x->tw) return false;
+    if (!(x->tw == 512 && (x->th == 512 || x->th == 256)) && !(x->tw >= 32 && x->tw <= 512 && x->th >= 8 && x->th <= 64)) return false;
     s = fonts_get(r, x, addr);
-    if (!s) return;
+    if (!s) return false;
     h->tbase = s->out;
     h->tw = h->tbw = 2 * s->w;
     h->th = 2 * s->h;
     h->tstride = (uint32_t)s->w;   /* 2w texels, 4 bits each */
     h->tswz = 0;
     h->tuv = 2.0f;
+    return true;
 }
 
 /* The context drawing the same primitive into the shadows (h), from the 1x one; false at 1x. */
-static bool setup_hd(raster *r, const ctx *x, ctx *h)
+/* A text primitive (fonts_use): the context drawing it into its target's 2x layer (h, *lay), true.
+   Any other: false, with *lay the layer it draws over (NULL when none has text). */
+static bool setup_hd(raster *r, const ctx *x, ctx *h, raster_hd **lay)
 {
-    uint32_t fbp = PSP_VRAM_BASE | (r->reg[0x9C] & 0x1FFFF0u), zbp = PSP_VRAM_BASE | (r->reg[0x9E] & 0x1FFFF0u);
-    int s = r->scale, rows = x->sy1 + 1;
-    raster_hd *c, *z = NULL;
-    if (s < 2 || r->p->vblanks < r->p->draw_from) return false;
-    if (!hd_ready(r, fbp, x->fbw, x->fbbpp, rows) || (x->zb && !hd_ready(r, zbp, x->zbw, 2, rows))) raster_flush(r);
-    c = hd_get(r, fbp, x->fbw, x->fbbpp, rows);
-    if (!c) return false;
-    if (x->zb) {
-        z = hd_get(r, zbp, x->zbw, 2, rows);
-        if (z == c) z = NULL;
-        c = hd_get(r, fbp, x->fbw, x->fbbpp, rows);   /* (in case the depth shadow evicted it) */
-        if (!c) return false;
+    uint32_t fbp = PSP_VRAM_BASE | (r->reg[0x9C] & 0x1FFFF0u);
+    raster_hd *c;
+    *lay = NULL;
+    if (r->scale < 2 || !r->font || r->p->vblanks < r->p->draw_from) return false;
+    if (x->tex && !x->clear) {
+        *h = *x;
+        if (fonts_use(r, x, h)) {
+            /* the layer is drawn here at once, over what the primitives before left in VRAM */
+            raster_flush(r);
+            c = hd_get(r, fbp, x->fbw, x->fbbpp, x->sy1 + 1);
+            if (!c) return false;
+            h->s = 2;
+            h->fb = c->px;
+            h->fbw = x->fbw * 2;
+            h->zb = NULL;
+            h->zbw = 0;
+            h->ztest = h->zwrite = false;
+            h->sx0 = x->sx0 * 2; h->sy0 = x->sy0 * 2;
+            h->sx1 = x->sx1 * 2 + 1; h->sy1 = x->sy1 * 2 + 1;
+            h->band_n = 0;
+            h->snap = -1;
+            h->npix = 0;
+            c->drawn = true;
+            *lay = c;
+            return true;
+        }
     }
-    *h = *x;
-    h->s = s;
-    h->fb = c->px;
-    h->fbw = x->fbw * s;
-    c->drawn = true;
-    h->zb = z ? z->px : NULL;
-    h->zbw = z ? x->zbw * s : 0;
-    if (z) z->drawn = true;
-    h->ztest = x->ztest && h->zb;
-    h->sx0 = x->sx0 * s; h->sy0 = x->sy0 * s;
-    h->sx1 = x->sx1 * s + s - 1; h->sy1 = x->sy1 * s + s - 1;
-    if (r->font && s == 2 && x->tex) fonts_use(r, x, h);
-    return true;
+    c = hd_find(r, fbp, x->fbw, x->fbbpp);
+    if (c && c->any) {
+        c->drawn = true;
+        *lay = c;
+    }
+    return false;
 }
 
 static void up(const ctx *h, const vtx *a, vtx *o)
@@ -3059,7 +3122,8 @@ static void queue_ctx(raster *r, const ctx *x, const ctx *h, int *xi, int *hi)
 /* One primitive's drawing: queued (q) or drawn here at once. */
 typedef struct {
     raster *r;
-    ctx *x, *h;           /* the 1x context and the shadow's (NULL at 1x) */
+    ctx *x, *h;           /* the 1x context and, for text, the 2x layer's (else NULL) */
+    raster_hd *lay;       /* the target's text layer: drawn (h) or drawn over (NULL when none) */
     bool q;
     int xi, hi;
     bool self;            /* the texture may take in the target (before_prim) */
@@ -3121,24 +3185,59 @@ static void emit_one(emitter *e, int kind, ctx *x, int ci, const vtx *a, const v
     }
 }
 
-/* At 1x and in the shadow. */
-static void emit(emitter *e, int kind, const vtx *a, const vtx *b, const vtx *c)
+static void draw_now(ctx *x, int kind, const vtx *a, const vtx *b, const vtx *c)
 {
-    emit_one(e, kind, e->x, e->xi, a, b, c);
-    if (e->h) {
-        vtx A, B, C;
-        up(e->h, a, &A);
-        if (b) up(e->h, b, &B);
-        if (c) up(e->h, c, &C);
-        emit_one(e, kind, e->h, e->hi, &A, b ? &B : NULL, c ? &C : NULL);
+    switch (kind) {
+    case J_TRI: draw_triangle(x, a, b, c); break;
+    case J_SPRITE: draw_sprite(x, a, b); break;
+    case J_LINE: draw_line(x, a, b); break;
+    default: draw_point(x, a); break;
     }
 }
 
-static void emit_begin(emitter *e, raster *r, ctx *x, ctx *h, bool self)
+/* The 1x pixels a primitive may touch (exclusive ends), within the scissor. */
+static void prim_box(const ctx *x, const vtx *a, const vtx *b, const vtx *c, int *x0, int *y0, int *x1, int *y1)
+{
+    float lx = a->x, hx = a->x, ly = a->y, hy = a->y;
+    if (b) { if (b->x < lx) lx = b->x; if (b->x > hx) hx = b->x; if (b->y < ly) ly = b->y; if (b->y > hy) hy = b->y; }
+    if (c) { if (c->x < lx) lx = c->x; if (c->x > hx) hx = c->x; if (c->y < ly) ly = c->y; if (c->y > hy) hy = c->y; }
+    *x0 = x->sx0; *y0 = x->sy0; *x1 = x->sx1 + 1; *y1 = x->sy1 + 1;
+    if (lx >= -65536.0f && hx <= 65536.0f && ly >= -65536.0f && hy <= 65536.0f) {   /* (not NaN) */
+        int a0 = (int)floorf(lx) - 1, a1 = (int)ceilf(hx) + 2, b0 = (int)floorf(ly) - 1, b1 = (int)ceilf(hy) + 2;
+        if (a0 > *x0) *x0 = a0;
+        if (a1 < *x1) *x1 = a1;
+        if (b0 > *y0) *y0 = b0;
+        if (b1 < *y1) *y1 = b1;
+    }
+}
+
+/* At 1x, and text in its 2x layer too: drawn here at once, over the layer's pixels brought up to
+   date from VRAM, which it then owns. (Anything else takes back the pixels it changes as it draws
+   them: ctx.own.) */
+static void emit(emitter *e, int kind, const vtx *a, const vtx *b, const vtx *c)
+{
+    emit_one(e, kind, e->x, e->xi, a, b, c);
+    if (e->lay && e->h) {
+        int x0, y0, x1, y1;
+        prim_box(e->x, a, b, c, &x0, &y0, &x1, &y1);
+        {
+            vtx A, B, C;
+            hd_sync(e->r, e->lay, x0, y0, x1, y1);
+            up(e->h, a, &A);
+            if (b) up(e->h, b, &B);
+            if (c) up(e->h, c, &C);
+            draw_now(e->h, kind, &A, b ? &B : NULL, c ? &C : NULL);
+            hd_mark(e->lay, x0, y0, x1, y1, 1);
+        }
+    }
+}
+
+static void emit_begin(emitter *e, raster *r, ctx *x, ctx *h, raster_hd *lay, bool self)
 {
     e->r = r;
     e->x = x;
     e->h = h;
+    e->lay = lay;
     e->xi = e->hi = -1;
     e->q = mt_get(r) != NULL;
     e->self = self;
@@ -3147,7 +3246,7 @@ static void emit_begin(emitter *e, raster *r, ctx *x, ctx *h, bool self)
     e->vmax = -1e30f;
     texture_of(r, x, &e->tlo, &e->thi);
     if (!e->q) return;
-    queue_ctx(r, x, h, &e->xi, &e->hi);
+    queue_ctx(r, x, NULL, &e->xi, &e->hi);
     e->n0 = r->mt->njob;
     /* a texture in VRAM: a primitive drawing there later waits until this one is drawn */
     if (!self && e->thi > e->tlo && (e->tlo >> 24) == (PSP_VRAM_BASE >> 24) && !add_read(r->mt, e->tlo, e->thi))
@@ -3197,15 +3296,18 @@ static void self_end(emitter *e)
 static void emit_end(emitter *e, bool self)
 {
     (void)self;
+    if (e->h) {
+        e->r->pixels += e->h->npix;
+        e->h->npix = 0;
+    }
     if (e->q) {
         if (e->self) self_end(e);
         else if (e->flush_after) raster_flush(e->r);
         if (e->r->mt->njob >= MT_MAX_JOBS) raster_flush(e->r);
         return;
     }
-    e->r->pixels += e->x->npix + (e->h ? e->h->npix : 0);
+    e->r->pixels += e->x->npix;
     e->x->npix = 0;
-    if (e->h) e->h->npix = 0;
 }
 
 static bool drawing(const raster *r) { return r->p->vblanks >= r->p->draw_from; }
@@ -3269,11 +3371,13 @@ static void prim(raster *r, uint32_t arg)
     if (ok) {
         int tw = x.tex ? x.tw : 1, th = x.tex ? x.th : 1;
         bool self = before_prim(r, &x);
-        ctx hx, *h = setup_hd(r, &x, &hx) ? &hx : NULL;
+        raster_hd *lay;
+        ctx hx, *h = setup_hd(r, &x, &hx, &lay) ? &hx : NULL;
         emitter em;
+        if (lay && !h) { x.own = lay->own; x.ownw = lay->w; x.ownh = lay->rows; }
         vtx first;
         memset(&first, 0, sizeof first);
-        emit_begin(&em, r, &x, h, self);
+        emit_begin(&em, r, &x, h, lay, self);
         for (int i = 0; i < count; i++) {
             uint32_t k = isz == 0 ? (uint32_t)i : isz == 1 ? ib[i] : isz == 2 ? rd_u16(ib + 2 * i) : rd_u32(ib + 4 * i);
             vtx cur;
@@ -3492,9 +3596,11 @@ static void patch(raster *r, uint32_t arg, bool spline)
     } else if (setup(r, &x, &ft)) {
         int tw = x.tex ? x.tw : 1, th = x.tex ? x.th : 1, su = 0, sv = 0;
         bool self = before_prim(r, &x);
-        ctx hx, *h = setup_hd(r, &x, &hx) ? &hx : NULL;
+        raster_hd *lay;
+        ctx hx, *h = setup_hd(r, &x, &hx, &lay) ? &hx : NULL;
         emitter em;
-        emit_begin(&em, r, &x, h, self);
+        if (lay && !h) { x.own = lay->own; x.ownw = lay->w; x.ownh = lay->rows; }
+        emit_begin(&em, r, &x, h, lay, self);
         if (p->trace_hle)
             LOGD(SUB_MACHINE, "GE patch tex %d fmt %d %dx%d at 0x%06X tfx %d tcc %d blend %d 0x%03X fix %06X %06X atest %d ztest %d uv scale %.3f %.3f off %.3f %.3f colour0 %.0f %.0f %.0f %.0f",
                  x.tex, x.tfmt, x.tw, x.th, r->reg[0xA0] & 0xFFFFFF, x.tfx, x.tcc, x.blend, r->reg[0xDF] & 0xFFF, r->reg[0xE0], r->reg[0xE1],
@@ -3565,25 +3671,28 @@ static raster_hd *hd_at(raster *r, uint32_t addr, uint32_t stride, int bpp, int 
     return NULL;
 }
 
-/* A block transfer into a shadowed target: copied from the source's shadow when it has one, else
-   the new 1x pixels scaled up. */
+/* A block transfer into a target with a text layer: the source's layer and its text come along
+   when it has one, else the pixels are the 1x ones again. */
 static void transfer_hd(raster *r, uint32_t src, uint32_t sw, uint32_t sx, uint32_t sy, uint32_t dst, uint32_t dw,
                         uint32_t dx, uint32_t dy, uint32_t w, uint32_t h, int bpp)
 {
-    int ox, oy, ix, iy, s = r->scale;
+    int ox, oy, ix, iy;
     raster_hd *d = hd_at(r, dst, dw, bpp, &ox, &oy), *sh;
     if (!d) return;
     ox += (int)dx;
     oy += (int)dy;
     sh = hd_at(r, src, sw, bpp, &ix, &iy);
     if (sh) { ix += (int)sx; iy += (int)sy; }
-    if (sh && ix + (int)w <= sh->w && iy + (int)h <= sh->rows && ox + (int)w <= d->w && oy + (int)h <= d->rows) {
-        for (uint32_t y = 0; y < h * (uint32_t)s; y++)
-            memmove(d->px + (((size_t)oy * (size_t)s + y) * (size_t)(d->w * s) + (size_t)ox * (size_t)s) * (size_t)bpp,
-                    sh->px + (((size_t)iy * (size_t)s + y) * (size_t)(sh->w * s) + (size_t)ix * (size_t)s) * (size_t)bpp,
-                    (size_t)w * (size_t)s * (size_t)bpp);
+    if (sh && sh->any && ix + (int)w <= sh->w && iy + (int)h <= sh->rows && ox + (int)w <= d->w && oy + (int)h <= d->rows) {
+        for (uint32_t y = 0; y < h * 2u; y++)
+            memmove(d->px + (((size_t)oy * 2 + y) * (size_t)(d->w * 2) + (size_t)ox * 2) * (size_t)bpp,
+                    sh->px + (((size_t)iy * 2 + y) * (size_t)(sh->w * 2) + (size_t)ix * 2) * (size_t)bpp,
+                    (size_t)w * 2 * (size_t)bpp);
+        for (uint32_t y = 0; y < h; y++)
+            memmove(d->own + ((size_t)oy + y) * (size_t)d->w + (size_t)ox, sh->own + ((size_t)iy + y) * (size_t)sh->w + (size_t)ix, w);
+        d->any = true;
     } else {
-        hd_upscale(r, d, ox, oy, ox + (int)w, oy + (int)h);
+        hd_mark(d, ox, oy, ox + (int)w, oy + (int)h, 0);
     }
     d->drawn = true;
 }

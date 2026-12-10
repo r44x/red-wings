@@ -116,6 +116,7 @@ static bool apply_fields(ov_row *r, const json_value *o, char *err, size_t cap)
     r->advanced = json_bool(o, "advanced", r->advanced);
     r->per_player = json_bool(o, "per_player", r->per_player);
     r->danger = json_bool(o, "danger", r->danger);
+    r->disabled = json_bool(o, "disabled", r->disabled);
     r->stick = json_bool(o, "stick", r->stick);
     r->ascii = json_bool(o, "ascii", r->ascii);
     r->min = (float)json_number(o, "min", r->min);

@@ -41,6 +41,7 @@ typedef struct {
     bool advanced;             /* RecompLauncher's "advanced" flag */
     bool per_player;           /* one value per player (the Controls tab) */
     bool danger;               /* the label in red (Quit game) */
+    bool disabled;             /* greyed and always its default: a choice the project doesn't offer yet */
     ov_choice *choices;        /* segmented, dropdown, toggle (off, on) */
     int nchoices;
     char source[32];           /* a dropdown's choices (its own choices when the host has none, and

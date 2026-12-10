@@ -400,12 +400,12 @@ static uint8_t *read_all(const char *path, size_t *n)
     return d;
 }
 
-/* The displayed frame at the internal resolution (--scale). */
+/* The displayed frame: at 960x544 with --game-font (its sharp text), else 480x272. */
 static bool save_frame(psp *p, const char *path)
 {
     static uint8_t rgba[960 * 544 * 4];
-    int s = psp_render_scale(p);
-    return psp_frame_rgba_hd(p, rgba) && png_write_rgba(path, rgba, 480 * s, 272 * s);
+    if (!psp_game_font_on(p)) return psp_frame_rgba(p, rgba) && png_write_rgba(path, rgba, 480, 272);
+    return psp_frame_rgba_hd(p, rgba) && png_write_rgba(path, rgba, 960, 544);
 }
 
 /* boot's per-vblank hook: screenshots (--shots every, --shot-from first) to <data>/shots/vNNNNNN.png,
@@ -715,7 +715,6 @@ static int cmd_boot(int argc, char **argv)
 {
     static wav_rec wav;
     const char *wav_path = NULL;
-    int scale = 1;
     bool skip_movies = false, use_game_font = false;
     static boot_hook hook;
     uint64_t vblanks = 0, draw_from = 0;
@@ -814,7 +813,6 @@ static int cmd_boot(int argc, char **argv)
             }
         }
         else if (strcmp(argv[i], "--wav") == 0 && i + 1 < argc) wav_path = argv[++i];
-        else if (strcmp(argv[i], "--scale") == 0 && i + 1 < argc) scale = atoi(argv[++i]);
         else if (strcmp(argv[i], "--skip-movies") == 0) skip_movies = true;
         else if (strcmp(argv[i], "--game-font") == 0) use_game_font = true;
         else if (strcmp(argv[i], "--watch") == 0 && i + 1 < argc) hook.watch = (uint32_t)strtoul(argv[++i], NULL, 16);
@@ -866,8 +864,6 @@ static int cmd_boot(int argc, char **argv)
     }
     p->on_vblank = boot_vblank;
     p->on_vblank_user = &hook;
-    if (scale != 1 && scale != 2) { fprintf(stderr, "--scale: 1 or 2\n"); psp_destroy(p); return 2; }
-    psp_set_render_scale(p, scale);
     p->skip_movies = skip_movies;
     psp_set_game_font(p, use_game_font ? game_font() : NULL);
     if (wav_path) {
@@ -1073,7 +1069,7 @@ static void help(void)
            "  manifest <dump>      every file's size, SHA-1 and first sector, as C (for\n"
            "                       games/versions_files.inc)\n"
            "  boot <ver|elf> [n] [--vblanks v] [--shots v] [--shot-from v] [--input a-b:MASK,...]\n"
-           "       [--trace-hle] [--trace-from v] [--interp] [--draw-from v] [--watch a] [--wav f] [--scale 2]\n"
+           "       [--trace-hle] [--trace-from v] [--interp] [--draw-from v] [--watch a] [--wav f]\n"
            "       [--skip-movies] [--game-font]\n"
            "       [--dump-ram] [--free a[&m][,!b[&m]...]@v[-w]] [--busy-input MASK[+MASK...]/P]\n"
            "       [--idle a[&m][,!b...]] [--hold a[&m][,!b...]:MASK/N[@t]] [--settle n] [--walker tile,step[/MASK]]\n"
@@ -1092,10 +1088,10 @@ static void help(void)
            "                       and says how much of the run it covered; --draw-from: draw\n"
            "                       no pixels before vblank v (faster; the game runs the same);\n"
            "                       --wav f: the sound as a WAV file, and how much of it is\n"
-           "                       not silent; --scale 2: the GE draws at twice the PSP's\n"
-           "                       resolution and the screenshots are 960x544;\n"
+           "                       not silent;\n"
            "                       --skip-movies: every movie ends as soon as it starts;\n"
-           "                       --game-font: with --scale 2, the text drawn with the new font;\n"
+           "                       --game-font: sharp text (the text drawn again at 2x with\n"
+           "                       the new fonts; the screenshots are 960x544);\n"
            "                       --watch addr: the 16 bytes at addr (hex) printed at each\n"
            "                       screenshot; --dump-ram: the guest RAM saved with each\n"
            "                       screenshot (vNNNNNN.ram); --free: from vblank v, --input's\n"

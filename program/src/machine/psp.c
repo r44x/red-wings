@@ -427,28 +427,34 @@ static void fb_to_rgba(const uint8_t *s, uint32_t bpp, uint32_t fmt, uint8_t *d)
     d[3] = 255;
 }
 
-bool psp_frame_rgba_hd(psp *p, uint8_t *out)
+bool psp_frame_rgba_text(psp *p, uint8_t *out)
 {
     uint32_t bpp = p->fb_format == 3 ? 4 : 2;
-    int s = psp_render_scale(p), ow = 480 * s;
     const uint8_t *hd;
-    if (s == 1) return psp_frame_rgba(p, out);
-    if (!p->fb_addr) return false;
-    hd = ge_hd_frame(p, p->fb_addr, (int)p->fb_width, (int)bpp);
-    if (hd) {
-        for (int y = 0; y < 272 * s; y++)
-            for (int x = 0; x < ow; x++)
-                fb_to_rgba(hd + ((size_t)y * p->fb_width * (size_t)s + (size_t)x) * bpp, bpp, p->fb_format, out + ((size_t)y * (size_t)ow + (size_t)x) * 4);
-        return true;
+    if (!p->fb_addr || (hd = ge_hd_frame(p, p->fb_addr, (int)p->fb_width, (int)bpp)) == NULL) return false;
+    for (int y = 0; y < 544; y++) {
+        const uint8_t *row = hd + (size_t)y * p->fb_width * 2 * bpp;
+        uint8_t *o = out + (size_t)y * 960 * 4;
+        if (p->fb_format == 3) {   /* already RGBA: only the alpha */
+            memcpy(o, row, 960 * 4);
+            for (int x = 0; x < 960; x++) o[x * 4 + 3] = 255;
+        } else {
+            for (int x = 0; x < 960; x++) fb_to_rgba(row + (size_t)x * bpp, bpp, p->fb_format, o + (size_t)x * 4);
+        }
     }
-    {   /* the CPU drew it (or nothing has been drawn at 2x yet): the 1x frame, each pixel s x s */
-        uint8_t *one = malloc(480 * 272 * 4);
-        if (!one || !psp_frame_rgba(p, one)) { free(one); return false; }
-        for (int y = 0; y < 272 * s; y++)
-            for (int x = 0; x < ow; x++) memcpy(out + ((size_t)y * (size_t)ow + (size_t)x) * 4, one + ((size_t)(y / s) * 480 + (size_t)(x / s)) * 4, 4);
-        free(one);
-        return true;
-    }
+    return true;
+}
+
+bool psp_frame_rgba_hd(psp *p, uint8_t *out)
+{
+    uint8_t *one;
+    if (psp_frame_rgba_text(p, out)) return true;
+    one = malloc(480 * 272 * 4);   /* no sharp text: the 1x frame, each pixel 2 x 2 */
+    if (!one || !psp_frame_rgba(p, one)) { free(one); return false; }
+    for (int y = 0; y < 544; y++)
+        for (int x = 0; x < 960; x++) memcpy(out + ((size_t)y * 960 + (size_t)x) * 4, one + ((size_t)(y / 2) * 480 + (size_t)(x / 2)) * 4, 4);
+    free(one);
+    return true;
 }
 
 bool psp_frame_rgba(const psp *p, uint8_t *out)
