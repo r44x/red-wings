@@ -325,15 +325,15 @@ static void dlg_start(psp *p, int d)
     p->dlg_params[d] = ARG(0);
 }
 
-#define SAVEDATA_BUSY_VBLANKS 40u   /* how long after a save-data call the game counts as busy with it */
-
-/* The save-data utility does its work at the start (machine/hle_savedata.c) and reports it when
-   the dialog finishes, after two updates like the others. */
+/* The save-data utility does its work at the start (machine/hle_savedata.c), so it reports it at
+   once: the first poll reads 3 (finished, waiting for its shutdown), skipping the init and running
+   states the other dialogs go through. The game polls once a frame, and its loop takes whichever
+   state it reads (USA, 2026-12-10): a file then takes 4 polls instead of 8 (one with the shutdown,
+   then the 0s the game waits for), so the saves show up sooner at the game's own speed. */
 static void savedata_init_start(psp *p)
 {
     uint32_t r;
     if (p->dlg_status[DLG_SAVEDATA] != 0) { hle_ret(p, 0x80110004u); return; }   /* one at a time */
-    p->savedata_until = p->vblanks + SAVEDATA_BUSY_VBLANKS;
     {
         uint64_t t0 = p->slow_ns ? rw_now_ns() : 0;
         r = savedata_run(p, ARG(0));
@@ -342,17 +342,12 @@ static void savedata_init_start(psp *p)
     if (p->stop_msg[0]) return;
     dlg_start(p, DLG_SAVEDATA);
     p->dlg_result[DLG_SAVEDATA] = r;
+    p->dlg_status[DLG_SAVEDATA] = 3;
+    dlg_finish(p, DLG_SAVEDATA);
     hle_ret(p, 0);
 }
 
-/* Every call notes that the game is busy with save data: Load Game asks for 4 files, each over 8
-   polls three vblanks apart and 3 more polls between them (USA, 2026-12-09), so 40 vblanks span
-   the gaps (SAVEDATA_BUSY_VBLANKS). */
-static void savedata_get_status(psp *p)
-{
-    p->savedata_until = p->vblanks + SAVEDATA_BUSY_VBLANKS;
-    dlg_get_status(p, DLG_SAVEDATA);
-}
+static void savedata_get_status(psp *p) { dlg_get_status(p, DLG_SAVEDATA); }
 static void savedata_update(psp *p) { dlg_update(p, DLG_SAVEDATA); }
 static void savedata_shutdown_start(psp *p) { dlg_shutdown(p, DLG_SAVEDATA); }
 

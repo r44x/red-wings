@@ -151,8 +151,6 @@ struct psp {
        (prof_wait_ns, left out: only the work counts) */
     uint64_t slow_ns, prof_t0, prof_ge_ns, prof_io_ns, prof_io_bytes, prof_sd_ns, prof_at3_ns, prof_mix_ns, prof_steps, prof_native;
     uint64_t prof_show_ns, prof_wait_ns;
-    uint64_t savedata_until;           /* the save-data utility was used lately: the vblank to which the window may
-                                          run the game faster (game/game_window.c) */
     uint32_t cpu_mhz;                  /* the CPU clock the game set (scePower_469989AD): instructions per microsecond */
     uint64_t step_frac;                /* what psp_advance carries over: ns x MHz short of a whole ns */
     uint64_t next_vblank_ns;
