@@ -32,6 +32,31 @@ bool psp_elf_sniff(const char *path)
     return ok;
 }
 
+bool psp_container_sniff(const char *path)
+{
+    uint8_t b[4];
+    FILE *f = fs_open(path, "rb");
+    bool ok;
+    if (!f) return false;
+    ok = fread(b, 1, 4, f) == 4 && memcmp(b, "~PSP", 4) == 0;
+    fclose(f);
+    return ok;
+}
+
+bool psp_elf_prefix_sha1(const char *path, uint32_t n, char out[41])
+{
+    uint8_t dg[20], *buf = malloc(n ? n : 1);
+    FILE *f = fs_open(path, "rb");
+    bool ok = buf && f && fread(buf, 1, n, f) == n;
+    if (f) fclose(f);
+    if (ok) {
+        sha1(buf, n, dg);
+        sha1_hex(dg, out);
+    }
+    free(buf);
+    return ok;
+}
+
 bool psp_elf_parse(const uint8_t *d, size_t n, psp_elf_info *out, char *err, size_t cap)
 {
     uint32_t phoff;

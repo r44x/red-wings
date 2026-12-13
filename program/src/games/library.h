@@ -22,6 +22,10 @@ typedef struct {
     int n;
     int dumps;                /* .iso / .chd files and disc folders looked at */
     int elfs;                 /* ELF files looked at */
+    /* the first file that looked like an EBOOT.BIN but isn't a known decrypted one, so the launcher
+       can say what it found instead of "missing" (empty if none) */
+    char stray[RW_PATH_MAX];
+    const char *stray_why;    /* "still encrypted", "a bad decryption", ... */
 } library;
 
 /* One call per dump or ELF found. ver is what it was recognised as (NULL if not); note says
@@ -32,7 +36,10 @@ void library_scan(library *lib, const char *dir, library_file_cb cb, void *user)
 const library_version *library_find(const library *lib, const rw_version *ver);
 bool library_ready(const library_version *v);
 
-/* Recognises one ELF file; fills note (cap bytes). */
+/* Recognises one ELF file; fills note (cap bytes). A known decrypted EBOOT.BIN followed by a few
+   extra bytes (a dump of the whole decrypted block, padding included) is recognised too: the ELF
+   itself is checked byte for byte. why (may be NULL) gets a short reason when it isn't recognised. */
 const rw_version *library_identify_elf(const char *path, char *note, size_t cap);
+const rw_version *library_identify_elf_why(const char *path, char *note, size_t cap, const char **why);
 
 #endif

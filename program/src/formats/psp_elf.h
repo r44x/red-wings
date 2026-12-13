@@ -25,5 +25,9 @@ bool psp_elf_sniff(const char *path);
 /* Checks it is a 32-bit little-endian MIPS ELF and reads its module info. */
 bool psp_elf_parse(const uint8_t *data, size_t n, psp_elf_info *out, char *err, size_t cap);
 bool psp_elf_identify(const char *path, psp_elf_info *out, char *err, size_t cap);
+/* The SHA-1 of the file's first n bytes (a decrypted module with bytes after its end). */
+bool psp_elf_prefix_sha1(const char *path, uint32_t n, char out[41]);
+/* Starts with ~PSP: a module still in its encrypted container (an EBOOT.BIN copied off the disc). */
+bool psp_container_sniff(const char *path);
 
 #endif

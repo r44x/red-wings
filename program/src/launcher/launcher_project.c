@@ -131,9 +131,20 @@ static int scan(void *user, const char *games_dir, void (*progress)(void *ctx, f
         if (v && library_ready(v)) {
             e->state = prepared(e->id) ? LV_READY : LV_NOT_RECOMPILED;
         } else if (v && v->dump[0]) {
+            const rw_version *other = NULL;
+            for (int k = 0; k < lib.n && !other; k++)
+                if (lib.v[k].ver != ver && lib.v[k].elf[0]) other = lib.v[k].ver;
             e->state = LV_CANT_RECOMPILE;
-            snprintf(e->problem, sizeof e->problem, "%s",
-                     "The decrypted EBOOT.BIN of this version is missing. Decrypt it from your dump and put it in the games folder.");
+            /* say what was found, so a wrong file isn't taken for a missing one */
+            if (other)
+                snprintf(e->problem, sizeof e->problem, "The decrypted EBOOT.BIN found is %s's, not this version's. Decrypt the EBOOT.BIN of this disc.",
+                         other->name);
+            else if (lib.stray[0])
+                snprintf(e->problem, sizeof e->problem, "%.60s isn't this version's decrypted EBOOT.BIN: %s.",
+                         fs_basename(lib.stray), lib.stray_why);
+            else
+                snprintf(e->problem, sizeof e->problem, "%s",
+                         "The decrypted EBOOT.BIN of this version is missing. Decrypt it from your dump and put it in the games folder.");
         } else if (v && v->elf[0]) {
             e->state = LV_CANT_RECOMPILE;
             snprintf(e->problem, sizeof e->problem, "%s", "The game's dump (ISO, CHD or disc folder) is missing from the games folder.");
