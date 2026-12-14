@@ -304,7 +304,11 @@ int setup_run(int argc, char **argv)
     if (have_disc && !eboot && !disc_has_elf) {
         char mine_elf[RW_PATH_MAX];
         fs_join(mine_elf, dir, "EBOOT.BIN");
-        if (!fs_is_file(mine_elf)) return wrong_input("eboot", "Pick the decrypted EBOOT.BIN of your disc.");
+        /* RecompLauncher asks for the EBOOT.BIN only with an .iso or .chd: a folder must hold it */
+        if (!fs_is_file(mine_elf))
+            return kind == DUMP_FOLDER
+                ? wrong_input("game", "This folder has no decrypted EBOOT.BIN. Decrypt it into the folder (PSP_GAME/SYSDIR/EBOOT.BIN.dec) with your decryption tool, or pick the disc's .iso and its decrypted EBOOT.BIN.")
+                : wrong_input("eboot", "Pick the decrypted EBOOT.BIN of your disc.");
     }
 
     /* the copies */

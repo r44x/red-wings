@@ -10,7 +10,7 @@
       "help": "Your own dump of the UMD, or of the Japanese PSN release. It is copied into Red Wings' data folder, since the game reads it while it plays.",
       "role": "game",
       "formats": [
-        { "type": "file", "extensions": ["iso", "ISO", "chd", "CHD"] },
+        { "type": "file", "extensions": ["iso", "chd"], "requires": ["eboot"] },
         { "type": "folder" }
       ]
     },
@@ -19,7 +19,7 @@
       "label": "The decrypted EBOOT.BIN of that disc (EBOOT.BIN, EBOOT.BIN.dec or an .elf)",
       "help": "The game's code, decrypted from your own disc with your own decryption tool. Red Wings never decrypts anything.",
       "role": "other",
-      "formats": [{ "type": "file", "extensions": ["BIN", "bin", "dec", "DEC", "elf", "ELF"] }]
+      "formats": [{ "type": "file", "extensions": ["bin", "dec", "elf"] }]
     }
   ],
   "prepare": {
