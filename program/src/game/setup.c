@@ -222,6 +222,7 @@ int setup_run(int argc, char **argv)
     char games[RW_PATH_MAX], stamp[RW_PATH_MAX], part[RW_PATH_MAX], dir[RW_PATH_MAX], id[32], err[256];
     char msg[400], note[256];
     const rw_version *ver = NULL, *ever = NULL;
+    const char *why = NULL;
     psp_disc d;
     dump_kind kind = DUMP_ISO;
     bool have_disc = false, disc_has_elf = false;
@@ -272,11 +273,14 @@ int setup_run(int argc, char **argv)
             snprintf(msg, sizeof msg, "%s wasn't found.", eboot);
             return wrong_input("eboot", msg);
         }
+        if (psp_container_sniff(eboot))
+            return wrong_input("eboot", "This EBOOT.BIN is still encrypted. Decrypt the EBOOT.BIN of your own disc with your decryption tool, and pick the file it writes.");
         if (!psp_elf_sniff(eboot))
-            return wrong_input("eboot", "This isn't a decrypted EBOOT.BIN. Decrypt the EBOOT.BIN of your own disc with your decryption tool, and pick the file it writes.");
-        ever = library_identify_elf(eboot, note, sizeof note);
+            return wrong_input("eboot", "This isn't a decrypted EBOOT.BIN (one starts with ELF). Decrypt the EBOOT.BIN of your own disc with your decryption tool, and pick the file it writes.");
+        ever = library_identify_elf_why(eboot, note, sizeof note, &why);
         if (!ever) {
-            snprintf(msg, sizeof msg, "This EBOOT.BIN isn't one Red Wings knows (%s).", note);
+            LOGW(SUB_LAUNCHER, "setup: %s: %s", eboot, note);
+            snprintf(msg, sizeof msg, "This isn't a decrypted EBOOT.BIN Red Wings knows: %s.", why ? why : note);
             return wrong_input("eboot", msg);
         }
         if (ver && ever != ver) {

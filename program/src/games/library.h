@@ -22,10 +22,13 @@ typedef struct {
     int n;
     int dumps;                /* .iso / .chd files and disc folders looked at */
     int elfs;                 /* ELF files looked at */
-    /* the first file that looked like an EBOOT.BIN but isn't a known decrypted one, so the launcher
-       can say what it found instead of "missing" (empty if none) */
-    char stray[RW_PATH_MAX];
-    const char *stray_why;    /* "still encrypted", "a bad decryption", ... */
+    /* The file that looked most like a decrypted EBOOT.BIN, or most like a dump, without being a known
+       one, so the launcher can say what it found and what's wrong instead of "missing" (empty if none).
+       why is plain words ("it's still encrypted"). */
+    char stray[RW_PATH_MAX], stray_why[112];
+    int stray_rank;
+    char stray_dump[RW_PATH_MAX], stray_dump_why[112];
+    int stray_dump_rank;
 } library;
 
 /* One call per dump or ELF found. ver is what it was recognised as (NULL if not); note says

@@ -93,6 +93,15 @@ static void read_set_up(char *id, size_t cap)
     id[strcspn(id, "\r\n \t")] = 0;
 }
 
+/* A file that looked like a dump but can't be used, said in plain words on every cartridge missing its
+   dump: a modified Japanese disc next to a USA EBOOT.BIN is the reason the USA one has none. */
+static bool dump_miss(const library *lib, char *out, size_t cap)
+{
+    if (!lib->stray_dump[0]) return false;
+    snprintf(out, cap, "%.48s can't be used: %.96s.", fs_basename(lib->stray_dump), lib->stray_dump_why);
+    return true;
+}
+
 static int scan(void *user, const char *games_dir, void (*progress)(void *ctx, float done, const char *what), void *ctx,
                 lv_entry *out, int cap)
 {
@@ -137,21 +146,26 @@ static int scan(void *user, const char *games_dir, void (*progress)(void *ctx, f
             e->state = LV_CANT_RECOMPILE;
             /* say what was found, so a wrong file isn't taken for a missing one */
             if (other)
-                snprintf(e->problem, sizeof e->problem, "The decrypted EBOOT.BIN found is %s's, not this version's. Decrypt the EBOOT.BIN of this disc.",
-                         other->name);
+                snprintf(e->problem, sizeof e->problem, "The EBOOT.BIN found is %s's, not this version's.", other->name);
             else if (lib.stray[0])
-                snprintf(e->problem, sizeof e->problem, "%.60s isn't this version's decrypted EBOOT.BIN: %s.",
-                         fs_basename(lib.stray), lib.stray_why);
+                snprintf(e->problem, sizeof e->problem, "%.48s can't be used: %.96s.", fs_basename(lib.stray), lib.stray_why);
             else
                 snprintf(e->problem, sizeof e->problem, "%s",
                          "The decrypted EBOOT.BIN of this version is missing. Decrypt it from your dump and put it in the games folder.");
         } else if (v && v->elf[0]) {
             e->state = LV_CANT_RECOMPILE;
-            snprintf(e->problem, sizeof e->problem, "%s", "The game's dump (ISO, CHD or disc folder) is missing from the games folder.");
+            if (!dump_miss(&lib, e->problem, sizeof e->problem))
+                snprintf(e->problem, sizeof e->problem, "%s", "The game's dump (ISO, CHD or disc folder) is missing from the games folder.");
         } else {
             e->state = LV_NOT_FOUND;
-            snprintf(e->problem, sizeof e->problem, "%s",
-                     "Put your dump of this version and its decrypted EBOOT.BIN in the games folder.");
+            if (dump_miss(&lib, e->problem, sizeof e->problem))
+                continue;
+            if (lib.stray[0]) {
+                snprintf(e->problem, sizeof e->problem, "%.48s can't be used: %.96s.", fs_basename(lib.stray), lib.stray_why);
+            } else {
+                snprintf(e->problem, sizeof e->problem, "%s",
+                         "Put your dump of this version and its decrypted EBOOT.BIN in the games folder.");
+            }
         }
     }
     return n;
