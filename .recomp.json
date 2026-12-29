@@ -1,0 +1,67 @@
+{
+  "$schema": "https://recomp.fyi/schema/v1.json",
+  "game": "Final Fantasy IV: The Complete Collection",
+  "wikidata": "Q5449389",
+  "system": "PSP",
+  "type": "recomp",
+  "project": "Red Wings",
+  "status": "released",
+  "targets": [
+    "Windows",
+    "Linux"
+  ],
+  "approach": "Static recompilation to C on the player's own PC, with a PSP runtime written for the project",
+  "original": [
+    {
+      "region": "USA",
+      "revision": "1.00",
+      "serial": "ULUS-10560",
+      "sha1": "e5147d5fcc300e4480120ccd0ea5dc4bc042cc51",
+      "crc32": "44d6551b",
+      "size": 880771072,
+      "files": [
+        { "name": "EBOOT.BIN", "sha1": "97900cd59e232e63acda19b219829226580fbad2", "size": 3752069 }
+      ]
+    },
+    {
+      "region": "Europe",
+      "revision": "1.00",
+      "serial": "ULES-01521",
+      "sha1": "01fff7e72868c0a0f6e816ff8d1926517ba62582",
+      "crc32": "2bbff0d5",
+      "size": 880771072,
+      "files": [
+        { "name": "EBOOT.BIN", "sha1": "9988c3bef20ecbb1ccf400d57648e1cc31a9c398", "size": 3752005 }
+      ]
+    },
+    {
+      "region": "Japan (UMD)",
+      "revision": "1.01",
+      "serial": "NPJH-50414",
+      "sha1": "c734cba82fde0137f3cc7aa5f9ef90eddb35ca7c",
+      "crc32": "2c6302f5",
+      "size": 880410624,
+      "files": [
+        { "name": "EBOOT.BIN", "sha1": "eb1ef209264316eb3b9bf10f4df75f94e290704d", "size": 3752349 }
+      ]
+    },
+    {
+      "region": "Japan (PSN)",
+      "revision": "1.01",
+      "serial": "NPJH-50414",
+      "sha1": "9bfede8f32beb95d180b0454a1c9146814d97a3a",
+      "crc32": "a8876f18",
+      "size": 880410624,
+      "files": [
+        { "name": "EBOOT.BIN", "sha1": "eb1ef209264316eb3b9bf10f4df75f94e290704d", "size": 3752349 }
+      ]
+    }
+  ],
+  "launchers": [
+    { "path": "program/packaging/recomplauncher.json", "format": "RecompLauncher" }
+  ],
+  "maintainers": [
+    { "name": "r44x", "link": "https://github.com/r44x" }
+  ],
+  "notes": "Early stage: automated tests play the opening hours on every version, with saving and loading; nobody has played a whole game through yet. Takes an ISO, a CHD or a folder of the disc's files, plus the decrypted EBOOT.BIN of that dump (the hashes listed are the ISO's and the decrypted file's). No game data included."
+}
