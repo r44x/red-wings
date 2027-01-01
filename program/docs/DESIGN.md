@@ -23,7 +23,9 @@ Found by Claude:
 
 ## Phases
 
-The current phase and each phase's exit criteria (from `PCUP/CLAUDE.md`, "Phases"). Gates need the user's sign-off.
+**Status: stable** (the user, 2027-01-01). Every phase below is done; what follows is hotfixes. 0.1.2 (2027-01-01, the user asked): the black line on the world map.
+
+The phases and their exit criteria (from `PCUP/CLAUDE.md`, "Phases"). Gates need the user's sign-off.
 
 - [x] 0 Intake (gate): answers and findings in, project created and registered, tests pass; signed off by the user (2026-12-05)
 - [x] 1 Reading the dumps (done 2026-12-05): scan, identify, verify, extract on ISO and CHD; versions recognised by content; unit tests with hand-built images
