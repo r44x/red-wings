@@ -1590,6 +1590,10 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
             for (int i = 0; i < 4; i++) cw_[n][i] = v[n]->c[i] * iw[n];
             for (int i = 0; i < 3; i++) sw_[n][i] = v[n]->s[i] * iw[n];
         }
+        /* Inside or not is asked of all three edges themselves (w0, w1, s2). The weight w2 is 1 - w0 - w1,
+           whose rounding can put a pixel centre that lies exactly on the third edge a hair outside both
+           triangles sharing it: a row of black dashes across the world map whenever its tiles met at
+           y + 0.5 while Cecil walked. */
         for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
             float cy = (float)py + 0.5f;
             /* The row's span from the three edges, two pixels wide of the true boundary so float
@@ -1619,26 +1623,28 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
                 /* edge(a, b, cx, cy) = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax) */
                 const __m128 e0k = _mm_set1_ps((v2->x - v1->x) * (cy - v1->y)), e0d = _mm_set1_ps(v2->y - v1->y), e0x = _mm_set1_ps(v1->x);
                 const __m128 e1k = _mm_set1_ps((v0->x - v2->x) * (cy - v2->y)), e1d = _mm_set1_ps(v0->y - v2->y), e1x = _mm_set1_ps(v2->x);
+                const __m128 e2k = _mm_set1_ps((v1->x - v0->x) * (cy - v0->y)), e2d = _mm_set1_ps(v1->y - v0->y), e2x = _mm_set1_ps(v0->x);
                 const __m128 i0 = _mm_set1_ps(iw[0]), i1 = _mm_set1_ps(iw[1]), i2 = _mm_set1_ps(iw[2]);
                 const __m128 u0 = _mm_set1_ps(uw[0]), u1 = _mm_set1_ps(uw[1]), u2 = _mm_set1_ps(uw[2]);
                 const __m128 t0 = _mm_set1_ps(vw[0]), t1 = _mm_set1_ps(vw[1]), t2 = _mm_set1_ps(vw[2]);
                 const __m128 z0 = _mm_set1_ps(v0->z), z1 = _mm_set1_ps(v1->z), z2 = _mm_set1_ps(v2->z);
                 for (; px + 3 <= sx1; px += 4) {
-                    float fw0[4], fw1[4], fw2[4], fq[4], fiq[4], fu[4], fv[4], fz[4];
+                    float fw0[4], fw1[4], fw2[4], fs2[4], fq[4], fiq[4], fu[4], fv[4], fz[4];
                     __m128 cx = _mm_add_ps(_mm_cvtepi32_ps(_mm_setr_epi32(px, px + 1, px + 2, px + 3)), vhalf);
                     __m128 w0 = _mm_mul_ps(_mm_sub_ps(e0k, _mm_mul_ps(e0d, _mm_sub_ps(cx, e0x))), vinv);
                     __m128 w1 = _mm_mul_ps(_mm_sub_ps(e1k, _mm_mul_ps(e1d, _mm_sub_ps(cx, e1x))), vinv);
                     __m128 w2 = _mm_sub_ps(_mm_sub_ps(vone, w0), w1);
+                    __m128 s2 = _mm_mul_ps(_mm_sub_ps(e2k, _mm_mul_ps(e2d, _mm_sub_ps(cx, e2x))), vinv);
                     __m128 q = _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, i0), _mm_mul_ps(w1, i1)), _mm_mul_ps(w2, i2));
                     __m128 iq = _mm_div_ps(vone, q);   /* (a lane with q 0 is skipped below) */
-                    _mm_storeu_ps(fw0, w0); _mm_storeu_ps(fw1, w1); _mm_storeu_ps(fw2, w2);
+                    _mm_storeu_ps(fw0, w0); _mm_storeu_ps(fw1, w1); _mm_storeu_ps(fw2, w2); _mm_storeu_ps(fs2, s2);
                     _mm_storeu_ps(fq, q); _mm_storeu_ps(fiq, iq);
                     _mm_storeu_ps(fu, _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, u0), _mm_mul_ps(w1, u1)), _mm_mul_ps(w2, u2)), iq));
                     _mm_storeu_ps(fv, _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, t0), _mm_mul_ps(w1, t1)), _mm_mul_ps(w2, t2)), iq));
                     _mm_storeu_ps(fz, _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, z0), _mm_mul_ps(w1, z1)), _mm_mul_ps(w2, z2)));
                     for (int l = 0; l < 4; l++) {
-                        if (fw0[l] < 0 || fw1[l] < 0 || fw2[l] < 0) continue;
-                        if ((fw0[l] == 0 && !tl0) || (fw1[l] == 0 && !tl1) || (fw2[l] == 0 && !tl2)) continue;
+                        if (fw0[l] < 0 || fw1[l] < 0 || fs2[l] < 0) continue;
+                        if ((fw0[l] == 0 && !tl0) || (fw1[l] == 0 && !tl1) || (fs2[l] == 0 && !tl2)) continue;
                         if (fq[l] == 0.0f) continue;
                         tri_pixel(x, px + l, py, fw0[l], fw1[l], fw2[l], fiq[l], fu[l], fv[l], fz[l], 256, same, flat_i, flat_si, sep,
                                   cw_, sw_, k);
@@ -1650,11 +1656,12 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
                 float cx = (float)px + 0.5f;
                 float w0 = edge(v1->x, v1->y, v2->x, v2->y, cx, cy) * inv_area;
                 float w1 = edge(v2->x, v2->y, v0->x, v0->y, cx, cy) * inv_area;
+                float s2 = edge(v0->x, v0->y, v1->x, v1->y, cx, cy) * inv_area;
                 float w2 = 1.0f - w0 - w1;
                 float q, iq, u, vv, z;
                 int fg;
-                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
-                if ((w0 == 0 && !tl0) || (w1 == 0 && !tl1) || (w2 == 0 && !tl2)) continue;
+                if (w0 < 0 || w1 < 0 || s2 < 0) continue;
+                if ((w0 == 0 && !tl0) || (w1 == 0 && !tl1) || (s2 == 0 && !tl2)) continue;
                 q = w0 * iw[0] + w1 * iw[1] + w2 * iw[2];
                 if (q == 0.0f) continue;
                 iq = 1.0f / q;

@@ -3,7 +3,7 @@
    alpha bits, per-vertex lighting (ambient, diffuse, specular, a reversed normal, separate
    specular after the texture), the colour test, logic operations, fog, morphing, skinning, texture
    projection, curved surfaces as points and lines, and the same picture drawn on one thread and
-   on several. No game data. */
+   on several, and no gaps between triangles sharing an edge. No game data. */
 #include "test.h"
 
 #include "gpu/raster.h"
@@ -479,6 +479,53 @@ static void test_threads(void)
     }
 }
 
+/* A grid of quads, two triangles each, whose shared edges lie on pixel centres (x + 0.5, y + 0.5), as
+   the world map's tiles do while Cecil walks: each pixel is drawn once, neither left black nor drawn
+   twice (the blend adds), whichever corner the triangles start from. */
+static void test_shared_edges(void)
+{
+    static const float ys[6] = {10.25f, 36.5f, 61.5f, 93.25f, 120.5f, 150.75f};
+    for (int first = 0; first < 3; first++) {
+        for (int cols = 3; cols <= 17; cols += 7) {
+            raster r;
+            uint32_t holes = 0, twice = 0;
+            float w = (float)(int)(400.0f / (float)cols) + 0.25f;
+            raster_init(&r, p);
+            memset(fb(), 0, 512 * 272 * 4);
+            target(&r);
+            cmd(&r, 0x21, 1);
+            cmd(&r, 0xDF, 10u | 10u << 4);   /* source x fixed + destination x fixed */
+            cmd(&r, 0xE0, 0xFFFFFF);
+            cmd(&r, 0xE1, 0xFFFFFF);
+            cmd(&r, 0x12, 7u << 2 | 3u << 7 | 1u << 23);   /* colour 8888, float positions, 2D */
+            for (int j = 0; j < 5; j++) {
+                for (int i = 0; i < cols; i++) {
+                    float x0 = 20.5f + w * (float)i, x1 = 20.5f + w * (float)(i + 1);
+                    const float q[6][2] = {{x0, ys[j]}, {x1, ys[j]}, {x0, ys[j + 1]},
+                                           {x1, ys[j]}, {x1, ys[j + 1]}, {x0, ys[j + 1]}};
+                    uint8_t *v = psp_ptr(p, VERTS, 6 * 16);
+                    for (int k = 0; k < 6; k++) {
+                        const float *c = q[k / 3 * 3 + (k + first) % 3];
+                        put32(v + 16 * k, 0x404040);
+                        putf(v + 16 * k + 4, c[0]); putf(v + 16 * k + 8, c[1]); putf(v + 16 * k + 12, 0);
+                    }
+                    r.vaddr = VERTS;
+                    cmd(&r, 0x04, 3u << 16 | 6);
+                    raster_flush(&r);
+                }
+            }
+            for (int y = 11; y < 150; y++)
+                for (int x = 21; x < 20 + (int)(w * (float)cols); x++) {
+                    holes += rgb(x, y) == 0;
+                    twice += rgb(x, y) > 0x404040;
+                }
+            CHECK(holes == 0);
+            CHECK(twice == 0);
+            raster_free(&r);
+        }
+    }
+}
+
 int main(void)
 {
     p = psp_create();
@@ -491,6 +538,7 @@ int main(void)
     test_tex_projection();
     test_patch_prims();
     test_threads();
+    test_shared_edges();
     psp_destroy(p);
     TEST_DONE();
 }
