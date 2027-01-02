@@ -27,6 +27,13 @@ on:
 permissions:
   contents: write
 
+# Publishing a full release sends both "published" and "released", so two runs start at once. Only the
+# newest run per tag goes on: two uploading together delete each other's files. Test builds (no tag) never
+# cancel anything.
+concurrency:
+  group: release-${{ github.event.release.tag_name || inputs.tag || github.run_id }}
+  cancel-in-progress: true
+
 env:
   # the release tag, empty for a test build (by hand, no tag)
   TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || (github.event_name == 'release' && github.event.release.tag_name || '') }}
