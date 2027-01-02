@@ -69,6 +69,31 @@ static const fix fixes[] = {
        0x08981F00u}}},
 };
 
+/* A fix to code that every version has word for word, found by looking for it: the run must be there
+   exactly once. No addresses, so it also reaches a version whose dump wasn't at hand. */
+#define CODE_WORDS 21
+typedef struct {
+    const char *what;
+    uint32_t code[CODE_WORDS];
+    struct { int at; uint32_t to; } put[2];
+} code_fix;
+
+/* The gap in an opening text box (Europe 0x08935898; seen in the inn of Kaipo, 2027-01-02). A box grows
+   for eight vblanks, by t from 0 to 1. Its frame's sides are h t high (h + 0x104 of the box object at
+   s0), its blue fill (h + 6) t: at t = 1 the fill reaches 6 rows under the frame's bottom edge, but at
+   t = 0.5 only 3, and up to 3 rows of the scene show between the two. A PSP draws it so too: the
+   numbers are the game's. The fix keeps the 6 rows whatever t is, h t + 6: "add the margin, then
+   multiply by t" becomes "multiply by t, then add the margin", in the same two instructions. An open
+   box doesn't change. */
+static const code_fix code_fixes[] = {
+    {"an opening text box's fill reaches its frame",
+     {0x460D6442u, 0xC61300B4u, 0xC60000F0u, 0xC60200CCu /* the margin, f2 */, 0x460D7B42u, 0x3C054120u, 0x46108C01u,
+      0xC60100C8u, 0xC6030104u /* t, f3 */, 0x46126B41u, 0x46107381u, 0x44858800u,
+      0x46027BC0u /* add.s f15, f15, f2 */, 0x460D9C81u, 0x46110400u, 0xE48E0060u, 0xE494006Cu, 0x46016300u,
+      0xE4920064u, 0x46037B42u /* mul.s f13, f15, f3 */, 0xE4900068u},
+     {{12, 0x46037BC2u /* mul.s f15, f15, f3 */}, {19, 0x46027B40u /* add.s f13, f15, f2 */}}},
+};
+
 static bool word_at(alg_cpu *c, uint32_t a, uint32_t *w)
 {
     const uint8_t *pg = c->page[(a & 0x1FFFFFFFu) >> ALG_PAGE_BITS];
@@ -86,6 +111,21 @@ static bool matches(alg_cpu *c, const fix_site *s, uint32_t lo, uint32_t hi)
         if (x < lo || x + 4 > hi || !word_at(c, x, &w) || w != s->expect[k].word) return false;
     }
     return true;
+}
+
+/* The only place in lo..hi that holds the fix's code; 0 if there is none, or more than one. */
+static uint32_t find_code(alg_cpu *c, const code_fix *f, uint32_t lo, uint32_t hi)
+{
+    uint32_t found = 0;
+    for (uint32_t a = (lo + 3u) & ~3u; a + 4u * CODE_WORDS <= hi; a += 4) {
+        uint32_t w;
+        int k = 0;
+        while (k < CODE_WORDS && word_at(c, a + 4u * (uint32_t)k, &w) && w == f->code[k]) k++;
+        if (k < CODE_WORDS) continue;
+        if (found) return 0;
+        found = a;
+    }
+    return found;
 }
 
 int fixes_apply(alg_cpu *c, uint32_t lo, uint32_t hi)
@@ -108,6 +148,17 @@ int fixes_apply(alg_cpu *c, uint32_t lo, uint32_t hi)
             n++;
         }
         if (!done) LOGD(SUB_MACHINE, "game fix not applied (its place isn't in this program): %s", f->what);
+    }
+    for (size_t i = 0; i < sizeof code_fixes / sizeof code_fixes[0]; i++) {
+        const code_fix *f = &code_fixes[i];
+        uint32_t at = find_code(c, f, lo, hi);
+        if (!at) {
+            LOGD(SUB_MACHINE, "game fix not applied (its place isn't in this program): %s", f->what);
+            continue;
+        }
+        for (size_t k = 0; k < sizeof f->put / sizeof f->put[0]; k++) alg_wr32(c, at + 4u * (uint32_t)f->put[k].at, f->put[k].to);
+        LOGI(SUB_MACHINE, "game fix at %08X: %s", at, f->what);
+        n++;
     }
     return n;
 }

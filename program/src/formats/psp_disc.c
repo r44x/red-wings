@@ -172,6 +172,15 @@ bool psp_disc_open(psp_disc *d, const char *path, char *err, size_t cap)
     return true;
 }
 
+void psp_disc_read_ahead(psp_disc *d)
+{
+    storage *ahead = storage_ahead(d->image);
+    if (!ahead) return;
+    if (d->file == d->image) d->file = ahead;   /* an ISO: the same storage, closed once */
+    d->image = ahead;
+    d->fs.s = ahead;
+}
+
 void psp_disc_close(psp_disc *d)
 {
     if (d->image && d->image != d->file) storage_close(d->image);

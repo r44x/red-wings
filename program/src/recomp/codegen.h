@@ -11,8 +11,9 @@
 #include <stdint.h>
 
 /* Bump whenever the analysis or the generated C changes: libraries carry it in their build id
-   and are rebuilt. */
-#define RW_CODEGEN_VERSION 8
+   and are rebuilt. Also when a game fix (games/fixes.c) changes: the code it's made from is then
+   another, and a version recompiled before would count as ready but run on the interpreter. */
+#define RW_CODEGEN_VERSION 9
 
 typedef struct {
     const char *build_id;       /* recorded in the module, checked when it's loaded */

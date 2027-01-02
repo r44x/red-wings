@@ -1040,6 +1040,12 @@ static int prepare_versions(int argc, char **argv)
     return 0;
 }
 
+static void play_progress(void *ctx, float done, const char *what)
+{
+    (void)ctx;
+    LOGI(SUB_LAUNCHER, "play: %3.0f%% %s", 100.0 * (double)done, what ? what : "");
+}
+
 int launcher_play(const char *id)
 {
     static lv_entry e[LV_MAX_ENTRIES];
@@ -1048,6 +1054,19 @@ int launcher_play(const char *id)
     for (int i = 0; i < n; i++) {
         if (id ? strcmp(e[i].id, id) != 0 : e[i].state != LV_READY) continue;
         if (best < 0 || e[i].order > e[best].order) best = i;
+    }
+    if (best < 0)   /* an update can ask for a new recompile, and RecompLauncher only ever starts --play */
+        for (int i = 0; i < n; i++)
+            if (!id && e[i].state == LV_NOT_RECOMPILED && (best < 0 || e[i].order > e[best].order)) best = i;
+    if (best >= 0 && e[best].state == LV_NOT_RECOMPILED && p->prepare) {
+        char want[sizeof e[0].id], err[256] = "";
+        snprintf(want, sizeof want, "%s", e[best].id);
+        LOGI(SUB_LAUNCHER, "play: recompiling %s first", want);
+        if (!p->prepare(p->user, &e[best], play_progress, NULL, err, sizeof err)) LOGE(SUB_LAUNCHER, "play: recompiling failed: %s", err);
+        n = scan_versions(NULL, e, LV_MAX_ENTRIES);
+        best = -1;
+        for (int i = 0; i < n; i++)
+            if (strcmp(e[i].id, want) == 0) best = i;
     }
     if (best < 0 || e[best].state != LV_READY) {
         LOGE(SUB_LAUNCHER, "play: %s", best < 0 ? "no such version is recompiled" : "that version isn't recompiled yet");

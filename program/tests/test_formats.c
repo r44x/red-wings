@@ -386,12 +386,67 @@ static void test_elf(void)
     CHECK(lib.n == 0);   /* neither is a known version */
 }
 
+/* A storage read ahead gives the same bytes as the one under it, in any order, to its last byte; a
+   range past the end or one the parent can't read fails, and the rest still reads. */
+typedef struct { storage s; storage *data; uint64_t bad; } broken_storage;
+
+static bool broken_read(storage *s, uint64_t off, void *buf, size_t n)
+{
+    broken_storage *b = (broken_storage *)s;
+    return !(off <= b->bad && b->bad < off + n) && storage_read(b->data, off, buf, n);
+}
+
+static void broken_close(storage *s) { storage_close(((broken_storage *)s)->data); }
+
+static void test_ahead(void)
+{
+    size_t size = (9u << 20) + 12345, done = 0;   /* more than is kept, and not whole blocks */
+    uint8_t *data = malloc(size), *buf = malloc(1u << 20);
+    broken_storage bs;
+    storage *s;
+    uint32_t r = 1;
+    CHECK(data && buf);
+    if (!data || !buf) { free(data); free(buf); return; }
+    for (size_t i = 0; i < size; i++) { r = r * 1664525u + 1013904223u; data[i] = (uint8_t)(r >> 24); }
+    s = storage_ahead(storage_memory(data, size));
+    CHECK(s && s->size == size);
+    while (done < size) {   /* in order, in the game's 192 KiB pieces */
+        size_t n = size - done < 196608 ? size - done : 196608;
+        CHECK(storage_read(s, done, buf, n) && memcmp(buf, data + done, n) == 0);
+        done += n;
+    }
+    for (int i = 0; i < 2000; i++) {
+        size_t off, n;
+        r = r * 1664525u + 1013904223u; off = (size_t)(r >> 4) % size;
+        r = r * 1664525u + 1013904223u; n = (size_t)(r >> 8) % (i % 50 ? 9000 : 1u << 20);
+        if (n > size - off) n = size - off;
+        CHECK(storage_read(s, off, buf, n) && memcmp(buf, data + off, n) == 0);
+    }
+    CHECK(!storage_read(s, size - 10, buf, 11));
+    storage_close(s);
+
+    memset(&bs, 0, sizeof bs);
+    bs.s.size = size;
+    bs.s.read = broken_read;
+    bs.s.close = broken_close;
+    bs.data = storage_memory(data, size);
+    bs.bad = 1000000;
+    s = storage_ahead(&bs.s);
+    CHECK(storage_read(s, 900000, buf, 10000) && memcmp(buf, data + 900000, 10000) == 0);   /* (the block after is the bad one) */
+    CHECK(!storage_read(s, 999000, buf, 2000));
+    CHECK(storage_read(s, 2000000, buf, 500000) && memcmp(buf, data + 2000000, 500000) == 0);
+    storage_close(s);
+    free(data);
+    free(buf);
+}
+
 int main(void)
 {
     test_sha1();
     test_sfo();
     test_iso();
     test_folder();
+    test_ahead();
     test_elf();
     TEST_DONE();
 }

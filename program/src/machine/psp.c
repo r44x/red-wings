@@ -104,6 +104,7 @@ bool psp_load(psp *p, const uint8_t *elf, size_t n, const char *dump, const char
     fixes_apply(c, p->mod.seg_addr[0], p->mod.end);   /* before anything reads or recompiles the code */
     if (dump && dump[0]) {
         if (!psp_disc_open(&p->disc, dump, err, cap)) return false;
+        psp_disc_read_ahead(&p->disc);
         p->have_disc = true;
     }
     snprintf(p->ms_root, sizeof p->ms_root, "%s", ms_root ? ms_root : "");

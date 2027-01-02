@@ -763,16 +763,20 @@ enum {
     K_LIN = 32,         /* with K_HOT: bilinear filtering; without, nearest */
     K_Z = 64,           /* with K_HOT: the depth test */
     K_NOATEST = 128,    /* with K_HOT: no alpha test */
-    K_T565 = 256        /* with K_HOT: a 16-bit RGB565 texture, not a palette (the Mist cave's walls and
+    K_T565 = 256,       /* with K_HOT: a 16-bit RGB565 texture, not a palette (the Mist cave's walls and
                            floors: 99% of the general loop's pixels on the mist route, 2026-12-09) */
+    K_NOTEX = 512,      /* with K_HOT: no texture, the alpha and stencil tests each on or off, no depth test
+                           (flat_state: the night's tint, the battle-start glass; 2027-01-02) */
+    K_NOBLEND = 1024,   /* with K_NOTEX: no blending */
+    K_T8888 = 2048      /* with K_HOT | K_PLAIN, for sampling only: 32-bit texels (sprite_copy_565) */
 };
 
 /* One texel, (tx, ty) already wrapped or clamped. */
 PIXEL_FN uint32_t texel_k(const ctx *x, int tx, int ty, unsigned k)
 {
     const bool hot = (k & K_HOT) != 0;
-    const uint32_t tbpp = hot ? ((k & K_T565) ? 16u : (k & K_PAL8) ? 8u : 4u) : x->tbpp;
-    const int tfmt = hot ? ((k & K_T565) ? 0 : (k & K_PAL8) ? 5 : 4) : x->tfmt;
+    const uint32_t tbpp = hot ? ((k & K_T8888) ? 32u : (k & K_T565) ? 16u : (k & K_PAL8) ? 8u : 4u) : x->tbpp;
+    const int tfmt = hot ? ((k & K_T8888) ? 3 : (k & K_T565) ? 0 : (k & K_PAL8) ? 5 : 4) : x->tfmt;
     uint32_t bx = (uint32_t)tx * tbpp / 8, stride = x->tstride, off;
     const uint8_t *p;
     if (hot ? !(k & K_PLAIN) : x->tswz) {
@@ -1127,6 +1131,80 @@ write:
     x->npix++;
 }
 
+#if RW_SSE2
+/* v / 255 rounded down in each 16-bit lane, as div255 */
+PIXEL_FN __m128i div255_v(__m128i v) { return _mm_srli_epi16(_mm_mulhi_epu16(v, _mm_set1_epi16(-32639 /* 0x8081 */)), 7); }
+
+/* Each lane of c * fa + d * fb (bytes in 16-bit lanes), over 255 rounded down, at most 255. The sum
+   can pass 16 bits, so it is made in 32; past 255 * 255 the answer is 255, and below it
+   (v + 1 + (v >> 8)) >> 8 is v / 255 exactly (checked for every value). */
+PIXEL_FN __m128i mad255_v(__m128i c, __m128i fa, __m128i d, __m128i fb)
+{
+    const __m128i one = _mm_set1_epi32(1), top = _mm_set1_epi32(65025);
+    __m128i lo = _mm_madd_epi16(_mm_unpacklo_epi16(c, d), _mm_unpacklo_epi16(fa, fb));
+    __m128i over = _mm_cmpgt_epi32(lo, top);
+    lo = _mm_or_si128(_mm_andnot_si128(over, lo), _mm_and_si128(over, top));
+    lo = _mm_srli_epi32(_mm_add_epi32(_mm_add_epi32(lo, one), _mm_srli_epi32(lo, 8)), 8);
+    return _mm_packs_epi32(lo, lo);
+}
+
+PIXEL_FN __m128i bytes_v(uint32_t c) { return _mm_unpacklo_epi8(_mm_cvtsi32_si128((int)c), _mm_setzero_si128()); }
+
+/* fragment_k for the K_HOT states, the four channels at once (2027-01-02: the battle transitions draw
+   over 0.8 million pixels a vblank, each about 30 ns on one thread before): the same integer
+   arithmetic, so the same pixels. in and sp hold bytes in 16-bit lanes. Text blended over keeps
+   fragment_k's way (own_gen, below): the caller's scalar colour is made only then. */
+PIXEL_FN void fragment_hot(ctx *x, int px, int py, __m128i in, __m128i sp, float u, float v, float z, unsigned k)
+{
+    uint8_t *fp = x->fb + ((size_t)py * (size_t)x->fbw + (size_t)px) * 4;
+    uint32_t dst, out, wa, sa, pix;
+    __m128i c = (k & K_NOTEX) ? in : div255_v(_mm_mullo_epi16(in, bytes_v(sample_k(x, u, v, k)))), d, o16;
+    int st;
+    c = _mm_min_epi16(_mm_add_epi16(c, sp), _mm_set1_epi16(255));   /* (sp's alpha lane is 0) */
+    sa = (uint32_t)_mm_extract_epi16(c, 3);
+    if (((k & K_NOTEX) ? x->atest : !(k & K_NOATEST)) && !test(x->afunc, (int)sa & x->amask, x->aref & x->amask)) return;
+    dst = rd_u32(fp);
+    st = (int)(dst >> 24);
+    wa = dst & 0xFF000000u;
+    if ((k & K_NOTEX) && !x->ste) goto blend;
+    if (!test(x->sfunc, x->sref & x->smask, st & x->smask)) { stencil_only(x, fp, dst, x->sop[0], st); return; }
+    if ((k & K_Z) && x->zb) {
+        uint8_t *zp = x->zb + ((size_t)py * (size_t)x->zbw + (size_t)px) * 2;
+        uint16_t zv = depth(z);
+        if (!test(x->zfunc, zv, (int)rd_u16(zp))) { stencil_only(x, fp, dst, x->sop[1], st); return; }
+        if (x->zwrite) { zp[0] = (uint8_t)zv; zp[1] = (uint8_t)(zv >> 8); }
+    }
+    if (x->sop[2] != 0) wa = stencil_alpha(x, stencil_op(x, x->sop[2], st)) << 24;
+blend:
+    d = bytes_v(dst);
+    if (k & K_NOBLEND)
+        o16 = c;
+    else if (k & K_BLEND_ALPHA)
+        o16 = div255_v(_mm_add_epi16(_mm_mullo_epi16(c, _mm_set1_epi16((short)sa)), _mm_mullo_epi16(d, _mm_set1_epi16((short)(255 - sa)))));
+    else
+        o16 = mad255_v(c, (k & K_BLEND_AFIX) ? _mm_set1_epi16((short)sa) : bytes_v(x->bfa), d, bytes_v(x->bfb));
+    out = (uint32_t)_mm_cvtsi128_si32(_mm_packus_epi16(o16, o16));
+    pix = (out & 0xFFFFFFu) | wa;
+    if (x->own && py < x->ownh && px < x->ownw) {   /* (see fragment_k's write) */
+        uint8_t *o = x->own + (size_t)py * (size_t)x->ownw + (size_t)px;
+        if (!(k & K_NOBLEND) && *o && *o == x->own_gen && x->own_px) {
+            const int col[4] = {_mm_extract_epi16(c, 0), _mm_extract_epi16(c, 1), _mm_extract_epi16(c, 2), (int)sa};
+            for (int sy = 0; sy < 2; sy++)
+                for (int sx = 0; sx < 2; sx++) {
+                    uint8_t *q = x->own_px + (((size_t)py * 2 + (size_t)sy) * (size_t)x->ownw * 2 + (size_t)px * 2 + (size_t)sx) * 4;
+                    uint32_t o2 = blend_px(x, col, rd_u32(q), (k & K_BLEND_ALPHA) != 0, (k & K_BLEND_AFIX) != 0, !(k & (K_BLEND_ALPHA | K_BLEND_AFIX)), true);
+                    o2 = (o2 & 0xFFFFFFu) | wa;
+                    memcpy(q, &o2, 4);
+                }
+        } else if (*o && ((k & K_NOBLEND) || sa != 0 || dst != pix)) {
+            *o = 0;
+        }
+    }
+    memcpy(fp, &pix, 4);   /* (x86-64: little-endian) */
+    x->npix++;
+}
+#endif
+
 PIXEL_FN void fragment_i(ctx *x, int px, int py, const int *in, const int *sp, float u, float v, float z, int fg)
 {
     fragment_k(x, px, py, in, sp, u, v, z, fg, 0);
@@ -1201,6 +1279,43 @@ static void sprite_copy(ctx *x, const int *col, int ix0, int ix1, int iy0, int i
     }
 }
 
+/* The same copy, nearest or bilinear, into an RGB565 target, which has no alpha to keep: every frame
+   of the game ends with two (the drawn picture shrunk to 256 x 256 for the next effect, and copied
+   to the displayed buffer, 196,000 pixels together; 2027-01-02). */
+PIXEL_FN void copy_565_k(ctx *x, const int *col, int ix0, int ix1, int iy0, int iy1, float x0, float y0, float u0,
+                         float v0, float du, float dv, unsigned k)
+{
+    const bool mod = x->tfx == 0 && (col[0] != 255 || col[1] != 255 || col[2] != 255);   /* (div255(255 t) is t) */
+    for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
+        float v = v0 + ((float)py + 0.5f - y0) * dv;
+        uint8_t *fp = x->fb + ((size_t)py * (size_t)x->fbw + (size_t)ix0) * 2;
+        own_clear(x, py, ix0, ix1);
+        for (int px = ix0; px <= ix1; px++, fp += 2) {
+            uint32_t t = sample_k(x, u0 + ((float)px + 0.5f - x0) * du, v, k);
+            if (mod)
+                t = div255((uint32_t)col[0] * (t & 0xFF)) | div255((uint32_t)col[1] * (t >> 8 & 0xFF)) << 8 |
+                    div255((uint32_t)col[2] * (t >> 16 & 0xFF)) << 16;
+            t = (t >> 3 & 0x1Fu) | (t >> 5 & 0x7E0u) | (t >> 8 & 0xF800u);   /* (to_fmt) */
+            fp[0] = (uint8_t)t;
+            fp[1] = (uint8_t)(t >> 8);
+        }
+        if (ix1 >= ix0) x->npix += (uint64_t)(ix1 - ix0 + 1);
+    }
+}
+
+static bool plain_copy_565(const ctx *x)
+{
+    return x->tex && x->tfmt == 3 && x->tbpp == 32 && !x->tswz && (x->tfx == 0 || x->tfx == 3) && !x->dbl && !x->sep && !x->atest &&
+           !x->ztest && !x->ste && !x->blend && !x->cmask && !x->amaskw && x->fbfmt == 0 && x->fbbpp == 2 && !x->fog && !x->ctest && !x->lop;
+}
+
+static void sprite_copy_565(ctx *x, const int *col, int ix0, int ix1, int iy0, int iy1, float x0, float y0, float u0,
+                            float v0, float du, float dv)
+{
+    if (x->linear) copy_565_k(x, col, ix0, ix1, iy0, iy1, x0, y0, u0, v0, du, dv, K_HOT | K_PLAIN | K_T8888 | K_LIN);
+    else copy_565_k(x, col, ix0, ix1, iy0, iy1, x0, y0, u0, v0, du, dv, K_HOT | K_PLAIN | K_T8888);
+}
+
 static bool hot_state(const ctx *x);
 static int hot_index(const ctx *x);
 
@@ -1212,6 +1327,14 @@ PIXEL_FN void sprite_k(ctx *x, const int *col, const int *sp, int ix0, int ix1, 
 {
     for (int py = band_next(x, iy0); py <= iy1; py = band_next(x, py + 1)) {
         float v = v0 + ((float)py + 0.5f - y0) * dv;
+#if RW_SSE2
+        if (k & K_HOT) {
+            const __m128i cv = _mm_packs_epi32(_mm_loadu_si128((const __m128i *)col), _mm_setzero_si128());
+            const __m128i sv = _mm_packs_epi32(_mm_setr_epi32(sp[0], sp[1], sp[2], 0), _mm_setzero_si128());
+            for (int px = ix0; px <= ix1; px++) fragment_hot(x, px, py, cv, sv, u0 + ((float)px + 0.5f - x0) * du, v, z, k);
+            continue;
+        }
+#endif
         for (int px = ix0; px <= ix1; px++)
             fragment_k(x, px, py, col, sp, u0 + ((float)px + 0.5f - x0) * du, v, z, 256, k);
     }
@@ -1478,6 +1601,10 @@ static void draw_sprite(ctx *x, const vtx *a, const vtx *b)
             sprite_copy(x, col, ix0, ix1, iy0, iy1, x0, y0, u0, v0, du, dv);
             return;
         }
+        if (plain_copy_565(x)) {
+            sprite_copy_565(x, col, ix0, ix1, iy0, iy1, x0, y0, u0, v0, du, dv);
+            return;
+        }
         if (hot_state(x)) {
             /* the fast loops always add the separate specular: zero here without LIGHT_MODE 1 */
             static const int none[3] = {0, 0, 0};
@@ -1513,6 +1640,29 @@ PIXEL_FN void tri_pixel(ctx *x, int px, int py, float w0, float w1, float w2, fl
 {
     float c[4], sc[3];
     int ci[4], si[3];
+#if RW_SSE2
+    if (k & K_HOT) {
+        __m128i cv, sv = _mm_setzero_si128();
+        if (same) {
+            cv = _mm_packs_epi32(_mm_loadu_si128((const __m128i *)flat_i), sv);
+            if (sep) sv = _mm_packs_epi32(_mm_setr_epi32(flat_si[0], flat_si[1], flat_si[2], 0), sv);
+        } else {
+            /* as the loops below, four lanes: weights, 1 / w, rounding, the clamp to 0-255 */
+            const __m128 v0 = _mm_set1_ps(w0), v1 = _mm_set1_ps(w1), v2 = _mm_set1_ps(w2), vq = _mm_set1_ps(iq), half = _mm_set1_ps(0.5f);
+            __m128 f = _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(v0, _mm_loadu_ps(cw_[0])), _mm_mul_ps(v1, _mm_loadu_ps(cw_[1]))),
+                                             _mm_mul_ps(v2, _mm_loadu_ps(cw_[2]))), vq);
+            cv = _mm_packs_epi32(_mm_cvttps_epi32(_mm_add_ps(f, half)), sv);
+            cv = _mm_unpacklo_epi8(_mm_packus_epi16(cv, cv), sv);
+            if (sep && x->sep) {
+                for (int i = 0; i < 3; i++) sc[i] = (w0 * sw_[0][i] + w1 * sw_[1][i] + w2 * sw_[2][i]) * iq;
+                for (int i = 0; i < 3; i++) si[i] = clamp255((int)(sc[i] + 0.5f));
+                sv = _mm_packs_epi32(_mm_setr_epi32(si[0], si[1], si[2], 0), sv);
+            }
+        }
+        fragment_hot(x, px, py, cv, sv, u, vv, z, k);
+        return;
+    }
+#endif
     if (same) {
         fragment_k(x, px, py, flat_i, sep ? flat_si : NULL, u, vv, z, fg, k);
         return;
@@ -1561,12 +1711,16 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
     cw = area > 0;
     minx = min3f(v0->x, v1->x, v2->x); maxx = max3f(v0->x, v1->x, v2->x);
     miny = min3f(v0->y, v1->y, v2->y); maxy = max3f(v0->y, v1->y, v2->y);
-    ix0 = floor_i(minx); ix1 = ceil_i(maxx);
-    iy0 = floor_i(miny); iy1 = ceil_i(maxy);
+    /* the pixels whose centres the box holds, a 64th of a pixel wider for the edges' rounding: the
+       battle swirl's 36,000 triangles cover three pixels each, where a wider box costs the most */
+    ix0 = ceil_i(minx - 0.515625f); ix1 = floor_i(maxx - 0.484375f);
+    iy0 = ceil_i(miny - 0.515625f); iy1 = floor_i(maxy - 0.484375f);
     if (ix0 < x->sx0) ix0 = x->sx0;
     if (iy0 < x->sy0) iy0 = x->sy0;
     if (ix1 > x->sx1) ix1 = x->sx1;
     if (iy1 > x->sy1) iy1 = x->sy1;
+    iy0 = band_next(x, iy0);
+    if (ix0 > ix1 || iy0 > iy1) return;
     for (int i = 0; i < 3; i++) {   /* perspective: interpolate attribute / w and 1 / w */
         float w = v[i]->w > 1e-6f || v[i]->w < -1e-6f ? v[i]->w : 1e-6f;
         iw[i] = 1.0f / w;
@@ -1586,7 +1740,7 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
         for (int i = 0; i < 4; i++) flat_i[i] = clamp255((int)(flat_c[i] + 0.5f));
         for (int i = 0; i < 3; i++) flat_si[i] = clamp255((int)(flat_s[i] + 0.5f));
         if (sep && !same_s) same = false;
-        for (int n = 0; n < 3; n++) {
+        for (int n = 0; n < 3 && !same; n++) {
             for (int i = 0; i < 4; i++) cw_[n][i] = v[n]->c[i] * iw[n];
             for (int i = 0; i < 3; i++) sw_[n][i] = v[n]->s[i] * iw[n];
         }
@@ -1601,7 +1755,7 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
                means edge * sign(area) >= 0, and each edge is K - D (cx - ax) along the row. */
             float xl = (float)ix0, xr = (float)ix1;
             int sx0, sx1;
-            for (int e = 0; e < 3; e++) {
+            for (int e = 0; e < 3 && ix1 - ix0 > 7; e++) {   /* (a narrow box: testing its pixels costs less than three divisions) */
                 const vtx *ea = v[(e + 1) % 3], *eb = v[(e + 2) % 3];
                 float d = eb->y - ea->y, kd = (eb->x - ea->x) * (cy - ea->y);
                 float sd = cw ? d : -d, bx;
@@ -1628,13 +1782,18 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
                 const __m128 u0 = _mm_set1_ps(uw[0]), u1 = _mm_set1_ps(uw[1]), u2 = _mm_set1_ps(uw[2]);
                 const __m128 t0 = _mm_set1_ps(vw[0]), t1 = _mm_set1_ps(vw[1]), t2 = _mm_set1_ps(vw[2]);
                 const __m128 z0 = _mm_set1_ps(v0->z), z1 = _mm_set1_ps(v1->z), z2 = _mm_set1_ps(v2->z);
-                for (; px + 3 <= sx1; px += 4) {
+                for (; px <= sx1; px += 4) {   /* (the last group may reach past sx1: lanes counts its pixels) */
+                    const int lanes = sx1 - px < 3 ? sx1 - px + 1 : 4;
+                    int out;
                     float fw0[4], fw1[4], fw2[4], fs2[4], fq[4], fiq[4], fu[4], fv[4], fz[4];
                     __m128 cx = _mm_add_ps(_mm_cvtepi32_ps(_mm_setr_epi32(px, px + 1, px + 2, px + 3)), vhalf);
                     __m128 w0 = _mm_mul_ps(_mm_sub_ps(e0k, _mm_mul_ps(e0d, _mm_sub_ps(cx, e0x))), vinv);
                     __m128 w1 = _mm_mul_ps(_mm_sub_ps(e1k, _mm_mul_ps(e1d, _mm_sub_ps(cx, e1x))), vinv);
                     __m128 w2 = _mm_sub_ps(_mm_sub_ps(vone, w0), w1);
                     __m128 s2 = _mm_mul_ps(_mm_sub_ps(e2k, _mm_mul_ps(e2d, _mm_sub_ps(cx, e2x))), vinv);
+                    out = _mm_movemask_ps(_mm_or_ps(_mm_or_ps(_mm_cmplt_ps(w0, _mm_setzero_ps()), _mm_cmplt_ps(w1, _mm_setzero_ps())),
+                                                    _mm_cmplt_ps(s2, _mm_setzero_ps()))) | (15 << lanes & 15);
+                    if (out == 15) continue;
                     __m128 q = _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, i0), _mm_mul_ps(w1, i1)), _mm_mul_ps(w2, i2));
                     __m128 iq = _mm_div_ps(vone, q);   /* (a lane with q 0 is skipped below) */
                     _mm_storeu_ps(fw0, w0); _mm_storeu_ps(fw1, w1); _mm_storeu_ps(fw2, w2); _mm_storeu_ps(fs2, s2);
@@ -1643,7 +1802,7 @@ PIXEL_FN void triangle_k(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2, un
                     _mm_storeu_ps(fv, _mm_mul_ps(_mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, t0), _mm_mul_ps(w1, t1)), _mm_mul_ps(w2, t2)), iq));
                     _mm_storeu_ps(fz, _mm_add_ps(_mm_add_ps(_mm_mul_ps(w0, z0), _mm_mul_ps(w1, z1)), _mm_mul_ps(w2, z2)));
                     for (int l = 0; l < 4; l++) {
-                        if (fw0[l] < 0 || fw1[l] < 0 || fs2[l] < 0) continue;
+                        if (out >> l & 1) continue;
                         if ((fw0[l] == 0 && !tl0) || (fw1[l] == 0 && !tl1) || (fs2[l] == 0 && !tl2)) continue;
                         if (fq[l] == 0.0f) continue;
                         tri_pixel(x, px + l, py, fw0[l], fw1[l], fw2[l], fiq[l], fu[l], fv[l], fz[l], 256, same, flat_i, flat_si, sep,
@@ -1837,6 +1996,18 @@ HOT_TRI(248, K_HOT | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST | K_T565)
 HOT_TRI(250, K_HOT | K_PLAIN | K_BLEND_AFIX | K_LIN | K_Z | K_NOATEST | K_T565)
 #undef HOT_TRI
 
+#if RW_SSE2   /* (fragment_hot knows these; fragment_k's general way draws the same) */
+/* Untextured triangles with the same plain states (K_NOTEX): blended by alpha, or not at all. */
+static bool flat_state(const ctx *x)
+{
+    return !x->tex && !x->clear && x->fbfmt == 3 && x->fbbpp == 4 && !x->cmask && !x->amaskw && !x->fog && !x->ctest && !x->lop &&
+           !x->ztest && (!x->blend || (x->bop == 0 && x->bsrc == 2 && x->bdst == 3));
+}
+
+static void tri_flat_blend(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT | K_NOTEX | K_BLEND_ALPHA); }
+static void tri_flat_plain(ctx *x, const vtx *a, const vtx *b, const vtx *c) { triangle_k(x, a, b, c, K_HOT | K_NOTEX | K_NOBLEND); }
+#endif
+
 static int hot_index(const ctx *x)
 {
     int blend = x->bsrc == 10 ? 0 : x->bdst == 3 ? 1 : 2;
@@ -1916,6 +2087,12 @@ static void draw_triangle(ctx *x, const vtx *v0, const vtx *v1, const vtx *v2)
         hot[hot_index(x)](x, v0, v1, v2);
         return;
     }
+#if RW_SSE2
+    if (flat_state(x)) {
+        (x->blend ? tri_flat_blend : tri_flat_plain)(x, v0, v1, v2);
+        return;
+    }
+#endif
     triangle_k(x, v0, v1, v2, 0);
 }
 
@@ -3321,7 +3498,7 @@ static void emit_one(emitter *e, int kind, ctx *x, int ci, const vtx *a, const v
             j->y0 = x->sy0;
             j->y1 = x->sy1;
             if (lo >= -65536.0f && hi <= 65536.0f) {   /* (not NaN) */
-                int y0 = (int)floorf(lo) - 1, y1 = (int)ceilf(hi) + 1;
+                int y0 = floor_i(lo) - 1, y1 = ceil_i(hi) + 1;
                 if (y0 > j->y0) j->y0 = y0;
                 if (y1 < j->y1) j->y1 = y1;
             }

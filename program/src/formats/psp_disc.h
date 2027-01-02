@@ -34,6 +34,9 @@ bool psp_disc_sniff(const char *path, dump_kind *kind);
 
 /* Opens and identifies. On failure err says why, for the CLI and launcher. */
 bool psp_disc_open(psp_disc *d, const char *path, char *err, size_t cap);
+/* For playing: what the game reads next is fetched ahead on a thread (storage_ahead), so a slow
+   drive or a CHD's decompression doesn't hold up the picture while a scene loads. */
+void psp_disc_read_ahead(psp_disc *d);
 void psp_disc_close(psp_disc *d);
 
 /* One line per file: status is "ok", "differs", "missing" or "extra". */
