@@ -23,7 +23,7 @@ Found by Claude:
 
 ## Phases
 
-**Status: stable** (the user, 2027-01-01). Every phase below is done; what follows is hotfixes. 0.1.2 (2027-01-01, the user asked): the black line on the world map.
+**Status: stable** (the user, 2027-01-01). Every phase below is done; what follows is hotfixes. 0.1.2 (2027-01-01, the user asked): the black line on the world map. 0.1.3 (2027-01-02, the user asked): smoother scene changes, disc read-ahead, opening text boxes.
 
 The phases and their exit criteria (from `PCUP/CLAUDE.md`, "Phases"). Gates need the user's sign-off.
 
